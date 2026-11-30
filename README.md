@@ -24,7 +24,7 @@ Apply *true* schema-first design principles. Type-safely inline native SQL, JSON
 ---
 
 **Language enhancements** improve developer productivity, such as:
-* [Parts (*true* delegation)](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-parts) **(New!)**
+* [Composition](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-parts) **(New!)**
 * [Extension methods](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-ext)
 * [Properties](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-props)
 * [Optional parameters & named arguments](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-params)
