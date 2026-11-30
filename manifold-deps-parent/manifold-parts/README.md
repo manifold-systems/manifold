@@ -7,7 +7,7 @@
 [![GitHub Repo stars](https://img.shields.io/github/stars/manifold-systems/manifold?logo=github&style=flat&color=tan)](https://github.com/manifold-systems/manifold)
 
 *Parts* is high-performance polymorphic runtime composition. It resolves a long-standing dilemma in object-oriented programming
-by reconciling **independent runtime components** and **polymorphism** while preserving arbitrary composition and eliminating
+by reconciling **independent runtime components** with **polymorphism** while preserving arbitrary composition and eliminating
 the hazards of inheritance.
 
 * `@link` connects objects together at runtime, automatically delegating interface implementation

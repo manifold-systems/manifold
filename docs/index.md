@@ -44,7 +44,7 @@ Works with JDK LTS releases 8 - 25 + latest, with comprehensive IDE support in *
 ## [Composition](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-parts)
 
 [*Parts*](https://github.com/manifold-systems/manifold/tree/master/manifold-deps-parent/manifold-parts/README.md) is high-performance polymorphic runtime composition. It resolves a long-standing dilemma in object-oriented
-programming by reconciling **independent runtime components** and **polymorphism** while preserving arbitrary composition
+programming by reconciling **independent runtime components** with **polymorphism** while preserving arbitrary composition
 and eliminating the hazards of inheritance.
 
 Use Parts in place of inheritance or alongside it.
