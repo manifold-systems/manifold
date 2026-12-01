@@ -51,7 +51,7 @@ public interface $PartClass
     {
       if( delegate == null )
       {
-        throw new IllegalStateException( "Delegate class instance is null for field `" + fieldName + "'" );
+        throw new NullPointerException( "Delegate class instance is null for field `" + fieldName + "'" );
       }
 
       if( isJdwpEnabled() )
