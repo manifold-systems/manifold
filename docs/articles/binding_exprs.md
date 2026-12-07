@@ -5,15 +5,15 @@ What if this were a real, compile time type-safe expression:
 2025 July 19   // → LocalDate 
 ```
 
-That’s the idea behind *binding expressions* -- a compiler plugin for Java that explores what it would be like if adjacency were a binary operator. In a nutshell, it lets adjacent expressions bind based on their static types, to form a new expression.
+That’s the idea behind *binding expressions*: a compiler plugin for Java that explores what it would be like if adjacency were a *type-directed* binary operator. In a nutshell, it lets adjacent *expressions* bind based on their *static types*, to form a new expression.
 
 ---
 
 ## Type-directed expression binding
 
-With binding expressions, adjacency is used as a syntactic trigger for a process called *expression binding*, where adjacent expressions are resolved through methods defined on their types.
+With binding expressions, adjacency is used as a syntactic trigger for a process called *expression binding*, where adjacent expressions resolve and combine based on their static types.
 
-Here are some examples of binding expressions in Java with the Manifold compiler plugin:
+Here are some simple examples of binding expressions in Java with the Manifold compiler plugin:
 
 ```java
 2025 July 19        // → LocalDate
@@ -22,19 +22,19 @@ Here are some examples of binding expressions in Java with the Manifold compiler
 Meet Alice Tuesday at 3pm  // → CalendarEvent
 ```
 
-A pair of adjacent expressions is a candidate for binding. If the LHS type defines:
+Bindings resolve simply by having a pair of adjacent expressions where the type of the expression on left defines:
 
 ```java
 <R> LR prefixBind(R right);
 ```
 
-...or the RHS type defines:
+...or the one on the right defines:
 
 ```java
 <L> RL postfixBind(L left);
 ```
 
-...then the compiler applies the appropriate binding. These bindings *nest and compose*, and the compiler attempts to reduce the entire series of expressions into a single, type-safe expression.
+The compiler applies the binding resulting in a new expression of type LR or RL. These bindings *nest and compose*, and the compiler attempts to reduce the entire series of expressions into a single, type-safe expression.
 
 ---
 
@@ -78,7 +78,7 @@ The expression reduces like this:
 ⇒ July.prefixBind(19)    // → LocalMonthDay
 ⇒ .postfixBind(2025)     // → LocalDate
 ```
-Although the reduction algorithm favors left-to-right binding, it systematically **retreats** from failed paths and continues exploring alternative reductions until a valid one is found. This isn’t parser-style backtracking — instead, it's a structured search that reduces adjacent operand pairs using available binding methods. In this case, the initial attempt to bind `2025 July` succeeds, but the resulting intermediate expression cannot bind with `19`, forcing the algorithm to retreat and try a different reduction. Binding `July 19` succeeds, yielding a `LocalMonthDay`, which can then bind with `2025` to produce a `LocalDate`.
+Although the reduction algorithm favors left-to-right binding, it systematically **retreats** from failed paths and continues exploring alternative reductions until a valid one is found. This is not parser backtracking, rather it is a deterministic structured search that reduces adjacent operand pairs using available binding methods. In this case, the initial attempt to bind `2025 July` succeeds, but the resulting intermediate expression cannot bind with `19`, forcing the algorithm to retreat and try a different reduction. Binding `July 19` succeeds, yielding a `LocalMonthDay`, which can then bind with `2025` to produce a `LocalDate`.
 
 ---
 
