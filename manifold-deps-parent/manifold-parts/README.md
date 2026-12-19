@@ -11,8 +11,8 @@ by reconciling **independent runtime components** with **polymorphism** while pr
 the hazards of inheritance.
 
 * `@link` connects objects together at runtime, automatically delegating interface implementation
-* `@part` classes reach overrides in linking objects, cleanly resolving the **_Self_ problem**
-* Links are ordinary objects that may be **supplied at construction**: composition is fully runtime-configurable
+* `@part` classes supply **polymorphism** to reach overrides in linking objects, cleanly resolving the _Self_ problem
+* Links are ordinary objects that may be **injected at construction**: composition is fully runtime-configurable
 * Self-dispatch at **vtable speed** enables composition as a *practical* alternative to inheritance/traits/mixins (see [Performance](#performance))
 
 Use Parts in place of inheritance or alongside it.
@@ -520,7 +520,7 @@ at construction.
 In all four cases, for each delegated interface, a part acquires the identity of the composite claiming that interface,
 independent of where execution enters the composition.
                                                                                           
-Here a topology (c) example demonstrates two independent composites, `PaidSubscriber` and `SuperSoldierAddon`, claiming
+Here, a topology (c) example demonstrates two independent composites, `PaidSubscriber` and `SuperSoldierAddon`, claiming
 different interfaces of the same `BasicHero` instance with no common composite. The call `subscriber.takeAction()` reaches
 self-calls through the respective roots: `strengthLevel()` through `SuperSoldierAddon` and `timeLimit()` through `PaidSubscriber`:
 
