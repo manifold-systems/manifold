@@ -90,7 +90,6 @@ components, but not open recursion: forwarding produces the `"Swing club!"` resu
 * [The Self problem](#the-self-problem)
 * [`@part`](#part)
 * [`@link`](#link)
-  * [](#)
 * [Default methods](#default-methods)
 * [Abstract parts](#abstract-parts)
 * [Inheritance](#inheritance)
@@ -100,6 +99,7 @@ components, but not open recursion: forwarding produces the `"Swing club!"` resu
     * [Usage on methods](#usage-on-methods)
     * [Additionally:](#additionally)
 * [Diamonds](#diamonds)
+* [Arbitrary composition](#arbitrary-composition)
 * [Performance](#performance)
 * [IDE Support](#ide-support)
   * [Install](#install)
@@ -110,7 +110,6 @@ components, but not open recursion: forwarding produces the `"Swing club!"` resu
   * [Gradle](#gradle)
   * [Maven](#maven)
 * [Javadoc](#javadoc)
-* [Paper](#paper)
 * [License](#license)
 * [Versioning](#versioning)
 * [Author](#author)
@@ -416,15 +415,9 @@ It is visible only to:
 # Diamonds
 
 When super interfaces overlap, a "diamond" relationship results. This is known as _the Diamond problem_.
-```text
-         Person
-           ▲▲
-          ╱  ╲
-   Student    Teacher
-         ▲    ▲
-          ╲  ╱
-           TA
-```
+
+<img src="./docs/diamond3.svg" alt="diamond">
+
 Should TA use Student's Person or Teacher's? Use `@link(share=Person.class)` to resolve the ambiguity.
 
 ```java
@@ -486,6 +479,45 @@ indicates the overlap with Person.
 
 >Note, `@part` classes are _not_ required with `@link(share=...)`; `share` applies equally to ordinary object composition.
 
+---
+
+# Arbitrary composition
+
+Mirroring the structural flexibility of standard object composition and forwarding, Parts supports unrestricted topologies
+expressed as behaviorally acyclic graphs where nodes are parts, composites, or ordinary objects, and edges are
+link fields. Each edge establishes a connection from a composite to a component through the interface specified by the link.
+
+Partial delegation permits a composite to claim only the interfaces it needs from a part's delegation surface, leaving the
+remaining interfaces for other composites to claim. This freedom gives rise to the four composition topology primitives:
+
+![topologies](./docs/topologies3.svg)
+
+*<sub>The four primary composition topologies under partial delegation. Arrows point from a delegating composite to the part it links.<br>
+(a) and (b) have a single source; (c) has two sources; (d) is sourceless.</sub>*
+
+The topologies are classified over two dimensions: the number of roots a part maintains and the number of sources the composition
+has. A root is an outermost node claiming one or more interfaces of a part's delegation surface; a source is a root with
+no incoming link edges.
+
+Each of the four topologies illustrated takes its reduced form using as few nodes and edges as possible while retaining
+the essential properties that make the topology distinct. Topologies (a) and (b) each have a single source, but (b) is multi-root;
+(c) is multi-root and multi-source; (d) is multi-root and sourceless. Topology (d) is structurally cyclic but behaviorally
+acyclic over distinct interfaces. Cycles over nondistinct interfaces are rejected.
+
+These four are exhaustive over the two dimensions. Of the six combinations the dimensions admit, two cannot occur: in reduced
+form, a single-rooted part forces a single source, and a sourceless graph is necessarily multi-root. This leaves (a)–(d).
+
+Forwarding admits these topologies, so by definition a general delegation model must as well. The topologies therefore provide
+a basis for verifying whether a delegation model supports arbitrary composition: does its treatment of open recursion remain
+correct under arbitrary extensions of each topology?
+
+To answer this question, another set of labeled edges may be drawn onto the structural delegation graph to form a second graph in which each part
+is connected to the composites claiming its interfaces, determined by following the delegation edges backwards along each
+interface of the part's delegation surface to the outermost composite claiming the interface. This derived identity graph
+reveals what open recursion under arbitrary composition requires: composite identity assigned per interface.
+
+In all four cases, for each delegated interface, a part acquires the identity of the composite claiming that interface,
+independent of where execution enters the composition. 
 ---
 
 # Performance
