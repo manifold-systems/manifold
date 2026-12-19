@@ -514,10 +514,51 @@ correct under arbitrary extensions of each topology?
 To answer this question, another set of labeled edges may be drawn onto the structural delegation graph to form a second graph in which each part
 is connected to the composites claiming its interfaces, determined by following the delegation edges backwards along each
 interface of the part's delegation surface to the outermost composite claiming the interface. This derived identity graph
-reveals what open recursion under arbitrary composition requires: composite identity assigned per interface.
+reveals what open recursion under arbitrary composition requires: composite identity assigned dynamically *per interface*
+at construction.
 
 In all four cases, for each delegated interface, a part acquires the identity of the composite claiming that interface,
-independent of where execution enters the composition. 
+independent of where execution enters the composition.
+                                                                                          
+Here a topology (c) example demonstrates two independent composites, `PaidSubscriber` and `SuperSoldierAddon`, claiming
+different interfaces of the same `BasicHero` instance with no common composite. The call `subscriber.takeAction()` reaches
+self-calls through the respective roots: `strengthLevel()` through `SuperSoldierAddon` and `timeLimit()` through `PaidSubscriber`:
+
+```java
+interface Actor { void takeAction(); int timeLimit(); }
+interface Combatant { int strengthLevel(); }
+
+@part class BasicHero implements Actor, Combatant {
+  private int elapsedTime = 11;
+  public void takeAction() { println("Attack with strength: " + strengthLevel()); }
+  public int timeLimit() { return 10; }
+  public int strengthLevel() { return outOfTime() ? 0 : 8; }
+  private boolean outOfTime() { return elapsedTime > timeLimit(); }
+}
+class PaidSubscriber implements Actor {
+  @link Actor actor;
+  PaidSubscriber(Actor actor) { this.actor = actor; }
+  public int timeLimit() { return 100; }
+}
+class SuperSoldierAddon implements Combatant {
+  @link Combatant combatant;
+  SuperSoldierAddon(Combatant combatant) { this.combatant = combatant; }
+  public int strengthLevel() { return combatant.strengthLevel() * 10; }
+}
+BasicHero basicHero = new BasicHero();
+PaidSubscriber subscriber = new PaidSubscriber(basicHero);
+SuperSoldierAddon addon = new SuperSoldierAddon(basicHero);
+subscriber.takeAction(); 
+```
+
+The call to `takeAction()` reaches `SuperSoldierAddon`'s `strengthLevel()`, yet `PaidSubscriber` and `SuperSoldierAddon`
+hold no reference to each other and link to the same `BasicHero` instance.
+
+Output:
+```text
+Attack with strength: 80
+```
+
 ---
 
 # Performance
