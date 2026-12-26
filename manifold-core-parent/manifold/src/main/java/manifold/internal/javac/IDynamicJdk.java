@@ -68,6 +68,22 @@ public interface IDynamicJdk
   List<Type> getTargets( JCTree.JCLambda tree );
   void setTargets( JCTree.JCLambda tree, List<Type> targets );
 
+  /**
+   * Set the owner of a functional expression (lambda or method reference).
+   * Note: the {@code owner} field on JCFunctionalExpression is not present on all JDKs (it existed in some JDK 11
+   * updates, was removed from JDK 16 through JDK 23, and was re-added in JDK 24+). A direct {@code tree.owner = owner}
+   * reference therefore fails to compile against JDKs that lack the field, so this default implementation sets it
+   * reflectively and simply no-ops when the field is absent.
+   */
+  default void setOwner( JCTree.JCFunctionalExpression tree, Symbol owner )
+  {
+    ReflectUtil.LiveFieldRef ownerField = ReflectUtil.WithNull.field( tree, "owner" );
+    if( ownerField != null )
+    {
+      ownerField.set( owner );
+    }
+  }
+
   Symbol getOperator( JCTree.JCExpression tree );
   void setOperator( JCTree.JCExpression tree, Symbol.OperatorSymbol operator );
 

@@ -356,6 +356,29 @@ class PropertyInference
     addField( propField, classSym, varClass, -1, true );
   }
 
+  /**
+   * Determine whether the given module symbol is ready for type resolution. The unnamed module's
+   * {@code visiblePackages} map is only populated once the compiler's module setup has completed; resolving a type
+   * through it before then throws an NPE in {@code Symtab.lookupPackage}.
+   *
+   * <p>Note: {@code Symbol.ModuleSymbol} only exists on JDK 9+, so its type is checked reflectively by class name
+   * rather than with an {@code instanceof} against the (possibly absent) class, which would fail to compile on JDK 8.
+   */
+  private boolean isModuleReady( Object moduleSym )
+  {
+    if( moduleSym == null )
+    {
+      return false;
+    }
+    // Symbol.ModuleSymbol is only present on JDK 9+; compare by class name to stay JDK 8 compile-compatible.
+    if( !"com.sun.tools.javac.code.Symbol$ModuleSymbol".equals( moduleSym.getClass().getName() ) )
+    {
+      return false;
+    }
+    Object visiblePackages = ReflectUtil.field( moduleSym, "visiblePackages" ).get();
+    return visiblePackages != null;
+  }
+
   private void addField( VarSymbol propField, ClassSymbol classSym, Class<? extends Annotation> varClass,
                          int existingDeclaredAccess, boolean addToClass )
   {
@@ -368,7 +391,13 @@ class PropertyInference
       }
       else // unnamed module
       {
-        ctx = ReflectUtil.field( Symtab.instance( context() ), "unnamedModule" ).get();
+        Object unnamedModule = ReflectUtil.field( Symtab.instance( context() ), "unnamedModule" ).get();
+        // The unnamed module's `visiblePackages` map is not populated until the compiler's module setup completes.
+        // Property inference from .class files can run during `enterTrees` (via ClassReaderCompleter), before that
+        // point. Resolving a type through an uninitialized unnamed module throws an NPE in `Symtab.lookupPackage`,
+        // so only use it once it is ready; otherwise fall back to the MODULE_CTX stack-based resolution in
+        // IDynamicJdk.getTypeElement (pass a null moduleCtx).
+        ctx = isModuleReady( unnamedModule ) ? unnamedModule : null;
       }
     }
 

@@ -70,6 +70,10 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
   private Set<ClassSymbol> _inferLater;
   private TaskEvent _taskEvent;
   private ParentMap _parents;
+  // lambdas that replaced property method references (see Analyze_Finish#visitReference). Used to suppress the
+  // cascading "method invoked with incorrect number of arguments" error that javac reports for the enclosing
+  // invocation, since the original method reference could not be attributed.
+  private final Set<JCLambda> _propRefLambdas = new HashSet<>();
 
   @Override
   public void init( BasicJavacTask javacTask, TypeProcessor typeProcessor )
@@ -135,6 +139,301 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
     _context = _javacTask.getContext();
     _propInference = new PropertyInference( field -> addToBackingFields( field ), () -> getContext() );
     ClassReaderCompleter.replaceCompleter( this );
+  }
+
+  @Override
+  public boolean isSuppressed( JCDiagnostic.DiagnosticPosition pos, String issueKey, Object[] args )
+  {
+    if( "compiler.err.invalid.mref".equals( issueKey ) && pos.getTree() instanceof JCMemberReference )
+    {
+      // suppress the error for method references that target a property, these are converted to lambdas
+      // that invoke the getter (see Analyze_Finish)
+      return isPropertyMethodRef( (JCMemberReference)pos.getTree() );
+    }
+    if( "compiler.err.method.invoked.with.incorrect.number.arguments".equals( issueKey ) &&
+      pos.getTree() instanceof JCMethodInvocation )
+    {
+      // javac cannot attribute a method reference that targets a property (there is no method named after the
+      // property), so it reports a cascading arity error for the enclosing invocation even though the reference is
+      // converted to a lambda that invokes the getter/setter (see Analyze_Finish#visitReference). Suppress it when
+      // the invocation (or a nested invocation in its receiver chain) has a property method reference argument.
+      return hasPropRefArg( (JCMethodInvocation)pos.getTree() );
+    }
+    return false;
+  }
+
+  /**
+   * Determine whether the given method invocation, or any invocation nested in its receiver chain (e.g. the
+   * {@code map} call in {@code Optional.of(p).map( Person::name ).orElse("")}), has an argument that is a property
+   * method reference or one of the lambdas that replaced such a reference.
+   */
+  private boolean hasPropRefArg( JCMethodInvocation invocation )
+  {
+    for( JCTree arg : invocation.args )
+    {
+      if( arg instanceof JCLambda && _propRefLambdas.contains( arg ) )
+      {
+        return true;
+      }
+      if( arg instanceof JCMemberReference && isPropertyMethodRef( (JCMemberReference)arg ) )
+      {
+        return true;
+      }
+    }
+
+    // check the receiver chain, e.g. Optional.of(p).map( Person::name ).orElse("") -- the map call is the receiver
+    // of the orElse call, and it has the property method reference argument
+    if( invocation.meth instanceof JCFieldAccess )
+    {
+      JCTree selected = ((JCFieldAccess)invocation.meth).selected;
+      if( selected instanceof JCMethodInvocation )
+      {
+        return hasPropRefArg( (JCMethodInvocation)selected );
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Determine whether the given method reference resolves to a property (readable or writable). Such references
+   * cannot be attributed by javac (there is no method named after the property), so the resulting {@code invalid.mref}
+   * error is suppressed and the reference is converted to a lambda in {@code Analyze_Finish} instead.
+   */
+  private boolean isPropertyMethodRef( JCMemberReference tree )
+  {
+    Type receiverType = getMethodRefReceiverType( tree );
+    if( receiverType == null || !(receiverType.tsym instanceof ClassSymbol) )
+    {
+      return false;
+    }
+
+    VarSymbol propField = findPropertyField( (ClassSymbol)receiverType.tsym, tree.name );
+    return propField != null && (isReadableProperty( propField ) || isWritableProperty( propField ));
+  }
+
+  /**
+   * The receiver type of a method reference is the type of its qualifier expression:
+   * <ul>
+   *   <li>{@code Person::name} (UNBOUND) -- {@code expr} is the {@code Person} type</li>
+   *   <li>{@code person::name} (BOUND/IMPLICIT) -- {@code expr} is the receiver expression</li>
+   * </ul>
+   */
+  private Type getMethodRefReceiverType( JCMemberReference tree )
+  {
+    Type exprType = tree.expr.type;
+    if( exprType != null && exprType.tsym instanceof ClassSymbol )
+    {
+      return exprType;
+    }
+    return null;
+  }
+
+  private VarSymbol findPropertyField( ClassSymbol classSym, Name name )
+  {
+    for( Symbol member : IDynamicJdk.instance().getMembersByName( classSym, name ) )
+    {
+      if( member instanceof VarSymbol && isPropertyField( member ) )
+      {
+        return (VarSymbol)member;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Determine the target functional interface type for a method reference based on the context in which it appears,
+   * e.g. the type of the variable it is assigned to, the parameter type it is passed to, or the return type of the
+   * enclosing method. This is used to build an equivalent lambda that is compatible with the expected functional
+   * interface when converting a property method reference to a lambda.
+   */
+  private Type getMethodRefTargetType( JCMemberReference tree )
+  {
+    Tree parent = getParent( tree );
+    while( parent instanceof JCTree.JCParens )
+    {
+      parent = getParent( parent );
+    }
+
+    if( parent instanceof JCVariableDecl )
+    {
+      // e.g., Function<Person,String> f = Person::name;
+      return ((JCVariableDecl)parent).type;
+    }
+    if( parent instanceof JCMethodInvocation )
+    {
+      // e.g., foo( Person::name ) -- find the corresponding parameter type
+      JCMethodInvocation invocation = (JCMethodInvocation)parent;
+      int argIndex = invocation.args.indexOf( tree );
+      if( argIndex < 0 )
+      {
+        return null;
+      }
+
+      // Resolve the invoked method symbol. Note that for a chained selector such as `Optional.of(p).map`, the
+      // JCFieldAccess.sym is not reliably the MethodSymbol (it can be a ClassSymbol when the selector has not been
+      // resolved to a method, e.g. because the method reference argument failed to attribute), so fall back to
+      // looking the method up by name on the selected type.
+      MethodSymbol methSym = resolveInvocationMethod( invocation, argIndex );
+      if( methSym != null )
+      {
+        // instantiate the method against the receiver type so generic parameter types (e.g. the T in
+        // ToIntFunction<? super T>) are resolved to concrete types
+        Type receiverType = invocation.meth instanceof JCFieldAccess
+          ? ((JCFieldAccess)invocation.meth).selected.type
+          : null;
+        Type methType = receiverType != null
+          ? getTypes().memberType( receiverType, methSym )
+          : methSym.type;
+        // a generic method's type is a ForAll (polytype) wrapping the MethodType, unwrap it to get the MethodType
+        if( methType instanceof Type.ForAll )
+        {
+          methType = methType.asMethodType();
+        }
+        if( methType instanceof Type.MethodType )
+        {
+          List<Type> argtypes = ((Type.MethodType)methType).argtypes;
+          if( argIndex < argtypes.size() )
+          {
+            return argtypes.get( argIndex );
+          }
+        }
+      }
+    }
+    if( parent instanceof JCReturn )
+    {
+      // e.g., return Person::name;
+      JCMethodDecl methodDecl = findEnclosingMethod( tree );
+      if( methodDecl != null )
+      {
+        return methodDecl.type.getReturnType();
+      }
+    }
+    if( parent instanceof JCAssign )
+    {
+      // e.g., f = Person::name;
+      return ((JCAssign)parent).lhs.type;
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the method symbol invoked by a {@link JCMethodInvocation} whose argument at {@code argIndex} is the
+   * method reference being converted.
+   * <p>
+   * For a simple selector such as {@code foo( Person::name )} the {@code JCIdent.sym} is the method symbol. For a
+   * chained selector such as {@code Optional.of(p).map( Person::name )} the selector is a {@code JCFieldAccess}, but
+   * its {@code sym} is not reliably the invoked {@code MethodSymbol} (it can be a {@code ClassSymbol} when the
+   * selector has not been resolved to a method, e.g. because the method reference argument failed to attribute). In
+   * that case the method is looked up by name on the selected type, preferring an overload whose parameter at
+   * {@code argIndex} is a functional interface (since a method reference is being passed).
+   *
+   * @param argIndex the index of the method reference argument within the invocation's argument list
+   */
+  private MethodSymbol resolveInvocationMethod( JCMethodInvocation invocation, int argIndex )
+  {
+    // simple selector, e.g. foo( Person::name )
+    if( invocation.meth instanceof JCIdent )
+    {
+      Symbol sym = ((JCIdent)invocation.meth).sym;
+      return sym instanceof MethodSymbol ? (MethodSymbol)sym : null;
+    }
+
+    if( !(invocation.meth instanceof JCFieldAccess) )
+    {
+      return null;
+    }
+    JCFieldAccess fa = (JCFieldAccess)invocation.meth;
+
+    // the field access sym is the method symbol when it has been resolved as such
+    if( fa.sym instanceof MethodSymbol )
+    {
+      return (MethodSymbol)fa.sym;
+    }
+
+    // fall back to looking the method up by name on the selected type
+    Type selectedType = fa.selected.type;
+    if( selectedType == null || !(selectedType.tsym instanceof ClassSymbol) )
+    {
+      return null;
+    }
+
+    MethodSymbol fallback = null;
+    for( Symbol member : IDynamicJdk.instance().getMembersByName( (ClassSymbol)selectedType.tsym, fa.name ) )
+    {
+      if( !(member instanceof MethodSymbol) )
+      {
+        continue;
+      }
+      MethodSymbol method = (MethodSymbol)member;
+      if( method.params().size() != invocation.args.size() )
+      {
+        continue;
+      }
+      // prefer an overload whose parameter at argIndex is a functional interface, since a method reference is passed
+      if( argIndex >= 0 && argIndex < method.params().size() &&
+        isFunctionalInterface( method.params().get( argIndex ).type ) )
+      {
+        return method;
+      }
+      if( fallback == null )
+      {
+        fallback = method;
+      }
+    }
+    return fallback;
+  }
+
+  private boolean isFunctionalInterface( Type type )
+  {
+    return findFunctionalInterfaceMethod( type ) != null;
+  }
+
+  private JCMethodDecl findEnclosingMethod( Tree tree )
+  {
+    Tree parent = getParent( tree );
+    while( parent != null )
+    {
+      if( parent instanceof JCMethodDecl )
+      {
+        return (JCMethodDecl)parent;
+      }
+      parent = getParent( parent );
+    }
+    return null;
+  }
+
+  /**
+   * Find the single abstract method of a functional interface type, e.g. {@code apply} for {@code Function},
+   * {@code applyAsInt} for {@code ToIntFunction}, or {@code accept} for {@code IntConsumer}. Returns null if the type
+   * is not a functional interface or does not have exactly one abstract method.
+   */
+  private MethodSymbol findFunctionalInterfaceMethod( Type targetType )
+  {
+    if( targetType == null || !(targetType.tsym instanceof ClassSymbol) )
+    {
+      return null;
+    }
+
+    ClassSymbol classSym = (ClassSymbol)targetType.tsym;
+    MethodSymbol found = null;
+    for( Symbol member : IDynamicJdk.instance().getMembers( classSym ) )
+    {
+      if( member instanceof MethodSymbol )
+      {
+        MethodSymbol method = (MethodSymbol)member;
+        if( (method.flags() & Flags.ABSTRACT) == 0 || method.isStatic() || (method.flags() & Flags.DEFAULT) != 0 )
+        {
+          continue;
+        }
+        if( found != null )
+        {
+          // more than one abstract method, not a functional interface (or ambiguous)
+          return null;
+        }
+        found = method;
+      }
+    }
+    return found;
   }
 
   private CompilationUnitTree getCompilationUnit()
@@ -1560,6 +1859,412 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
         reportError( tree, MSG_CANNOT_ACCESS_WRITEONLY_PROPERTY.get( tree.sym.flatName() ) );
       }
       return tree;
+    }
+
+    /**
+     * Convert a method reference to a property into a lambda that invokes the property's getter.
+     * <p>
+     * For example, given {@code @var String name;} in {@code Person}, the method reference {@code Person::name}
+     * does not resolve to a method (there is no {@code name()} method), so javac cannot attribute it as a normal
+     * method reference and reports {@code invalid.mref} (suppressed via {@link #isSuppressed}). Here we detect that
+     * the referenced name is a readable property on the receiver type and rewrite the reference into an equivalent
+     * lambda that calls the generated getter:
+     * <pre>
+     *   Person::name   ==>   ( p ) -> p.getName()
+     * </pre>
+     * This runs in ANALYZE:finished, before the DESUGAR phase, so the lambda is processed normally by
+     * {@code LambdaToMethod} rather than the unattributed method reference (which would crash desugaring).
+     */
+    @Override
+    public void visitReference( JCMemberReference tree )
+    {
+      super.visitReference( tree );
+
+      Type receiverType = getMethodRefReceiverType( tree );
+      if( receiverType == null || !(receiverType.tsym instanceof ClassSymbol) )
+      {
+        return;
+      }
+
+      // find the property field referenced by the method reference, e.g. `name` in Person::name
+      VarSymbol propField = findPropertyField( (ClassSymbol)receiverType.tsym, tree.name );
+      if( propField == null )
+      {
+        return;
+      }
+
+      // Determine the target functional interface type from the context in which the method reference appears,
+      // e.g. Function<Person,String> for Optional.map, ToIntFunction<Person> for Stream.mapToInt, IntConsumer for
+      // IntStream.forEach. This is needed because javac cannot attribute a method reference to a property (there is
+      // no method named after the property), so it leaves the reference's type as an error type.
+      Type rawTargetType = getMethodRefTargetType( tree );
+      if( rawTargetType == null )
+      {
+        return;
+      }
+
+      // Resolve the functional interface's single abstract method. Its signature determines whether the property is
+      // being read (getter) or written (setter):
+      //   - getter: the FI method takes the receiver as its (single) argument and returns the property type,
+      //             e.g. Function<Person,String>.apply(Person) -> String
+      //   - setter: the FI method takes the property type as its (single) argument and returns void,
+      //             e.g. IntConsumer.accept(int) -> void
+      MethodSymbol fiMethod = findFunctionalInterfaceMethod( rawTargetType );
+      if( fiMethod == null )
+      {
+        return;
+      }
+
+      Types types = getTypes();
+      Type.MethodType fiType = (Type.MethodType)types.memberType( fiMethod.owner.type, fiMethod );
+      List<Type> fiArgtypes = fiType.argtypes;
+      if( fiArgtypes.size() != 1 )
+      {
+        // a property method reference has a single input (the receiver or the assigned value)
+        return;
+      }
+
+      Type propType = types.memberType( receiverType, propField );
+      boolean fiReturnsVoid = fiType.getReturnType().getTag() == TypeTag.VOID;
+
+      JCClassDecl classDecl = _backingSymbols.isEmpty() ? null : _backingSymbols.peek().fst;
+      Symbol owner = classDecl == null ? null : classDecl.sym;
+
+      MethodSymbol getMethod = isReadableProperty( propField ) ? resolveGetMethod( receiverType, propField ) : null;
+      MethodSymbol setMethod = isWritableProperty( propField ) ? resolveSetMethod( receiverType, propField, types ) : null;
+
+      // Resolve the target type's type variables (e.g. the T in Function<? super T, ? extends U>) using the receiver
+      // and property types, so the resulting lambda type is concrete and compatible with the expected functional
+      // interface. For a getter the input type is the receiver and the output type is the property type; for a setter
+      // the input type is the property type.
+      if( !fiReturnsVoid && getMethod != null && matchesArgType( fiArgtypes.get( 0 ), receiverType ) )
+      {
+        // getter reference, e.g. Person::name ==> ( p ) -> p.getName()
+        Type targetType = resolveTypeVars( rawTargetType, receiverType, propType );
+        if( classDecl != null && !verifyAccess( tree, propField, getMethod, "Read" ) )
+        {
+          return;
+        }
+        JCLambda lambda = (JCLambda)makePropertyLambda( tree, targetType, owner, receiverType, getMethod, false );
+        _propRefLambdas.add( lambda );
+        result = lambda;
+        fixEnclosingInvocation( tree, lambda );
+      }
+      else if( fiReturnsVoid && setMethod != null && matchesArgType( fiArgtypes.get( 0 ), propType ) )
+      {
+        // setter reference, e.g. p::age ==> ( v ) -> p.setAge( v )
+        Type targetType = resolveTypeVars( rawTargetType, propType, null );
+        if( classDecl != null && !verifyAccess( tree, propField, setMethod, "Write" ) )
+        {
+          return;
+        }
+        JCLambda lambda = (JCLambda)makePropertyLambda( tree, targetType, owner, receiverType, setMethod, true );
+        _propRefLambdas.add( lambda );
+        result = lambda;
+        fixEnclosingInvocation( tree, lambda );
+      }
+    }
+
+    /**
+     * When a property method reference is replaced with a lambda, the enclosing method invocation (e.g. the
+     * {@code Optional.map} call in {@code Optional.of(p).map( Person::name )}) was left unattributed by javac,
+     * because the original method reference argument could not be resolved (there is no method named after the
+     * property). This leaves the invocation with an error type and a malformed method symbol, which crashes the
+     * DESUGAR phase ({@code TransTypes.visitApply} dereferences a null erased return type).
+     * <p>
+     * This method walks up the chain of enclosing method invocations and repairs each one: it re-resolves the
+     * invoked method symbol, instantiates its type against the receiver, and sets the invocation's type to the
+     * method's (instantiated) return type. The lambda's target functional interface type is used to infer the
+     * generic type arguments of the invoked method (e.g. the {@code U} in {@code Optional.map}).
+     *
+     * @param methodRef the original property method reference that was replaced with {@code lambda}
+     * @param lambda    the lambda that replaced the method reference
+     */
+    private void fixEnclosingInvocation( JCMemberReference methodRef, JCLambda lambda )
+    {
+      Tree parent = getParent( methodRef );
+      while( parent instanceof JCTree.JCParens )
+      {
+        parent = getParent( parent );
+      }
+
+      if( !(parent instanceof JCMethodInvocation) )
+      {
+        // the method reference is not a direct argument of an invocation (e.g. assigned to a variable), nothing to fix
+        return;
+      }
+
+      JCMethodInvocation invocation = (JCMethodInvocation)parent;
+      int argIndex = invocation.args.indexOf( lambda );
+      if( argIndex < 0 )
+      {
+        argIndex = invocation.args.indexOf( methodRef );
+      }
+
+      MethodSymbol methSym = resolveInvocationMethod( invocation, argIndex );
+      if( methSym == null )
+      {
+        return;
+      }
+
+      // instantiate the method type against the receiver type and repair the invocation
+      Type receiverType = invocation.meth instanceof JCFieldAccess
+        ? ((JCFieldAccess)invocation.meth).selected.type
+        : null;
+      repairInvocation( invocation, methSym, receiverType );
+
+      // repair any enclosing invocations in the chain, e.g. Optional.of(p).map(...).orElse(""). The parent of the
+      // map invocation is the .orElse field access (the method selector of the orElse invocation), whose parent is
+      // the orElse invocation, so step over the field access to reach the enclosing invocation.
+      Tree grandParent = getParent( invocation );
+      if( grandParent instanceof JCFieldAccess )
+      {
+        grandParent = getParent( grandParent );
+      }
+      while( grandParent instanceof JCMethodInvocation )
+      {
+        JCMethodInvocation outer = (JCMethodInvocation)grandParent;
+        MethodSymbol outerSym = resolveInvocationMethod( outer, outer.args.indexOf( invocation ) );
+        if( outerSym == null )
+        {
+          break;
+        }
+        Type outerReceiver = outer.meth instanceof JCFieldAccess
+          ? ((JCFieldAccess)outer.meth).selected.type
+          : null;
+        repairInvocation( outer, outerSym, outerReceiver );
+        invocation = outer;
+        grandParent = getParent( invocation );
+        if( grandParent instanceof JCFieldAccess )
+        {
+          grandParent = getParent( grandParent );
+        }
+      }
+    }
+
+    /**
+     * Repair a method invocation whose method reference argument was replaced with a lambda (see
+     * {@link #fixEnclosingInvocation}). The original method reference could not be attributed by javac (there is no
+     * method named after the property), so the invocation was left with an error type and a malformed method
+     * selector. This re-resolves the invoked method symbol, instantiates its type against the receiver, and sets:
+     * <ul>
+     *   <li>the method selector's symbol ({@code invocation.meth.sym}) to the resolved method symbol, so the
+     *       DESUGAR phase can erase it</li>
+     *   <li>the method selector's type ({@code invocation.meth.type}) to the instantiated method type, so
+     *       {@code TransTypes.visitApply} can read the parameter types via {@code tree.meth.type.getParameterTypes()}
+     *       (JDK 25+ reads the selector's type rather than the symbol's type)</li>
+     *   <li>the invocation's type ({@code invocation.type}) to the method's (instantiated) return type</li>
+     * </ul>
+     *
+     * @param methSym      the resolved method symbol invoked by the invocation
+     * @param receiverType the receiver type to instantiate the method type against, may be null for a static call
+     */
+    private void repairInvocation( JCMethodInvocation invocation, MethodSymbol methSym, Type receiverType )
+    {
+      // ensure the method selector's symbol is the resolved method symbol, so TransTypes can erase it
+      if( invocation.meth instanceof JCFieldAccess )
+      {
+        ((JCFieldAccess)invocation.meth).sym = methSym;
+      }
+      else if( invocation.meth instanceof JCIdent )
+      {
+        ((JCIdent)invocation.meth).sym = methSym;
+      }
+
+      // instantiate the method type against the receiver type
+      Type methType = computeMethodType( methSym, receiverType );
+      if( methType instanceof Type.MethodType )
+      {
+        // set the method selector's type to the instantiated method type, so TransTypes.visitApply can read the
+        // parameter types via tree.meth.type.getParameterTypes() (JDK 25+ reads the selector's type)
+        invocation.meth.type = methType;
+
+        Type returnType = ((Type.MethodType)methType).getReturnType();
+        // guard against a malformed return type (e.g. null) which would crash the DESUGAR phase
+        if( returnType != null )
+        {
+          invocation.type = returnType;
+        }
+      }
+    }
+
+    /**
+     * Compute the instantiated method type for {@code methSym} against {@code receiverType}. Generic type arguments
+     * that cannot be inferred (e.g. the {@code U} in {@code Optional.map}) are left as type variables, which is fine
+     * since the DESUGAR phase erases them.
+     *
+     * @return the instantiated method type, or null if it cannot be determined
+     */
+    private Type computeMethodType( MethodSymbol methSym, Type receiverType )
+    {
+      Types types = getTypes();
+
+      Type methType = receiverType != null
+        ? types.memberType( receiverType, methSym )
+        : methSym.type;
+      if( methType instanceof Type.ForAll )
+      {
+        methType = methType.asMethodType();
+      }
+      return methType instanceof Type.MethodType ? methType : null;
+    }
+
+    /**
+     * Determine whether a type {@code expected} (which may be a type variable or wildcard, e.g. the {@code T} in
+     * {@code Function<? super T>}) accepts a type {@code actual}. Type variables and wildcards are treated as
+     * accepting anything, since the concrete type is resolved separately when the target type is built.
+     */
+    private boolean matchesArgType( Type expected, Type actual )
+    {
+      Types types = getTypes();
+      if( expected instanceof Type.WildcardType || expected instanceof Type.TypeVar )
+      {
+        // a type variable or wildcard accepts the actual type; the concrete type is substituted later
+        return true;
+      }
+      return types.isSubtype( actual, expected ) || types.isSameType( actual, expected );
+    }
+
+    /**
+     * Resolve the type variables in a target functional interface type (e.g. the {@code T} and {@code U} in
+     * {@code Function<? super T, ? extends U>}) using the concrete input and output types derived from the property
+     * method reference. Type variables that appear in the functional interface's abstract method parameter position
+     * are replaced with {@code inputType}, and those in the return position are replaced with {@code outputType}.
+     *
+     * @param inputType  the type substituted for input type variables (the receiver type for a getter, the property
+     *                   type for a setter), may be null if there are no input type variables
+     * @param outputType the type substituted for output type variables (the property type for a getter), may be null
+     *                   if there are no output type variables
+     */
+    private Type resolveTypeVars( Type targetType, Type inputType, Type outputType )
+    {
+      if( targetType instanceof Type.ClassType )
+      {
+        Type.ClassType classType = (Type.ClassType)targetType;
+        List<Type> params = classType.getTypeArguments();
+        if( params.isEmpty() )
+        {
+          return targetType;
+        }
+
+        // determine which of the functional interface's type parameters are inputs vs the output by inspecting its
+        // abstract method signature
+        MethodSymbol fiMethod = findFunctionalInterfaceMethod( targetType );
+        Type.MethodType fiType = fiMethod == null ? null : (Type.MethodType)getTypes().memberType( fiMethod.owner.type, fiMethod );
+
+        List<Type> newParams = List.nil();
+        boolean changed = false;
+        for( Type param : params )
+        {
+          Type resolved = resolveTypeVarInParam( param, fiType, inputType, outputType );
+          if( resolved != param )
+          {
+            changed = true;
+          }
+          newParams = newParams.append( resolved );
+        }
+        if( !changed )
+        {
+          return targetType;
+        }
+        return new Type.ClassType( classType.getEnclosingType(), newParams, classType.tsym );
+      }
+      return targetType;
+    }
+
+    private Type resolveTypeVarInParam( Type param, Type.MethodType fiType, Type inputType, Type outputType )
+    {
+      Types types = getTypes();
+      if( param instanceof Type.WildcardType )
+      {
+        // A lambda's target functional interface type must not contain wildcards: javac resolves them (to their
+        // bound) during attribution, and the DESUGAR phase (Types.makeFunctionalInterfaceClass) cannot build a
+        // functional interface class from a wildcard-parameterized target. Replace the wildcard with its bound,
+        // e.g. `? super Person` -> Person, `? extends U` -> U (then resolve U below). An unbounded wildcard `?`
+        // has no meaningful bound, so fall back to its erasure (Object).
+        Type.WildcardType wildcard = (Type.WildcardType)param;
+        Type bound = wildcard.type;
+        if( bound == null || wildcard.isUnbound() )
+        {
+          bound = types.erasure( param );
+        }
+        // the bound may itself be a type variable (e.g. `? extends U`), resolve it against the input/output types
+        Type resolved = resolveTypeVarInParam( bound, fiType, inputType, outputType );
+        return resolved;
+      }
+      if( param instanceof Type.TypeVar )
+      {
+        Type.TypeVar typeVar = (Type.TypeVar)param;
+        if( fiType != null )
+        {
+          // a type variable used in the abstract method's parameter position is an input, otherwise it is the output
+          boolean isInput = fiType.argtypes.stream().anyMatch( t -> types.isSameType( t, typeVar ) );
+          Type replacement = isInput ? inputType : outputType;
+          if( replacement != null )
+          {
+            return replacement;
+          }
+        }
+      }
+      return param;
+    }
+
+    /**
+     * Build a lambda equivalent to a method reference that reads or writes a property. For example, given
+     * {@code @var String name;} in {@code Person}:
+     * <pre>
+     *   Person::name   ==>   ( p ) -> p.getName()      // getter
+     *   p::age         ==>   ( v ) -> p.setAge( v )   // setter
+     * </pre>
+     * The lambda's type is set to the target functional interface type resolved from the context in which the method
+     * reference appears, so that it remains compatible with the expected functional interface and is desugared
+     * correctly by {@code LambdaToMethod}.
+     *
+     * @param isSetter whether the lambda writes the property (via the setter) rather than reading it (via the getter)
+     */
+    private JCExpression makePropertyLambda( JCMemberReference tree, Type targetType, Symbol owner,
+                                             Type receiverType, MethodSymbol accessor, boolean isSetter )
+    {
+      TreeMaker make = getTreeMaker();
+      Names names = getNames();
+      Types types = getTypes();
+
+      // lambda parameter: for a getter it represents the receiver (e.g. `p` of type Person), for a setter it
+      // represents the value being assigned (e.g. `v` of type int)
+      Name paramName = names.fromString( "$propRef" );
+      Type paramType = isSetter ? accessor.params().get( 0 ).type : receiverType;
+      JCVariableDecl param = (JCVariableDecl)make.VarDef(
+        make.Modifiers( Flags.PARAMETER ), paramName, make.Type( paramType ), null ).setPos( tree.pos );
+      param.sym = new VarSymbol( Flags.PARAMETER, paramName, paramType, owner );
+      param.type = param.sym.type;
+
+      // body:
+      //   getter: p.getName()
+      //   setter: p.setAge( v )   (the receiver expression is captured from the method reference)
+      JCExpression receiver = isSetter ? tree.expr : make.Ident( param );
+      JCExpression body;
+      if( isSetter )
+      {
+        body = make.Apply( List.nil(),
+          IDynamicJdk.instance().Select( make, receiver, accessor ).setPos( tree.pos ),
+          List.of( make.Ident( param ) ) ).setPos( tree.pos );
+      }
+      else
+      {
+        body = make.Apply( List.nil(),
+          IDynamicJdk.instance().Select( make, receiver, accessor ).setPos( tree.pos ),
+          List.nil() ).setPos( tree.pos );
+      }
+      body.type = accessor.getReturnType();
+
+      JCLambda lambda = (JCLambda)make.Lambda( List.of( param ), body ).setPos( tree.pos );
+
+      IDynamicJdk.instance().setOwner( lambda, owner );
+
+      // set the lambda's type to the target functional interface type so it is desugared correctly
+      lambda.type = targetType;
+      IDynamicJdk.instance().setTargets( lambda, List.of( targetType ) );
+      return lambda;
     }
 
     private int tempVarIndex;
