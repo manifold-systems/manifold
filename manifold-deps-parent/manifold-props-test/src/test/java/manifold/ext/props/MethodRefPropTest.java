@@ -41,7 +41,8 @@ public class MethodRefPropTest
     Person p = new Person();
 
     // Property is used as getter
-    assertEquals( "bob", Optional.of(p).map( Person::name ).orElse( "" ));
+    assertEquals( "bob", Optional.of(p).map( Person::name ).map(String::trim).map(String::trim).orElse( "" ));
+    assertEquals( "bob", Optional.of(p).map( Person::name ).map(v -> v.trim()).orElse( "" ));
     Function<Person, String> getName = Person::name;
     assertEquals( "bob", getName.apply( p ) );
     assertEquals( 42, Stream.of(p).mapToInt( Person::age).sum() );

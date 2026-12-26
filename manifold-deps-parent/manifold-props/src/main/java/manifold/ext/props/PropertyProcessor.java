@@ -212,11 +212,9 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
   }
 
   /**
-   * The receiver type of a method reference is the type of its qualifier expression:
-   * <ul>
-   *   <li>{@code Person::name} (UNBOUND) -- {@code expr} is the {@code Person} type</li>
-   *   <li>{@code person::name} (BOUND/IMPLICIT) -- {@code expr} is the receiver expression</li>
-   * </ul>
+   * The receiver type of a method reference is the type of its qualifier expression, e.g. the {@code Person} type in
+   * {@code Person::name} or the type of the receiver expression in {@code person::name}. Returns null if the
+   * qualifier has not been attributed to a class type (e.g. a bound reference whose qualifier is a variable).
    */
   private Type getMethodRefReceiverType( JCMemberReference tree )
   {
@@ -238,6 +236,23 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
       }
     }
     return null;
+  }
+
+  /**
+   * Determine whether the given class has a method (real or generated) with the given name. Used to avoid
+   * rewriting a method reference to a property's getter when the reference should instead resolve to a real
+   * method of the same name.
+   */
+  private boolean hasMethodNamed( ClassSymbol classSym, Name name )
+  {
+    for( Symbol member : IDynamicJdk.instance().getMembersByName( classSym, name ) )
+    {
+      if( member instanceof MethodSymbol )
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1568,12 +1583,206 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
   class Analyze_Start extends TreeTranslator
   {
     private final Set<ClassSymbol> _visited = new HashSet<>();
+    // stack of enclosing classes during the tree walk, used to resolve the receiver type of a method reference
+    // (e.g. Person in Person::name) before javac has attributed the qualifier expression
+    private final Stack<JCClassDecl> _currentClasses = new Stack<>();
 
     @Override
     public void visitClassDef( JCClassDecl classDecl )
     {
-      super.visitClassDef( classDecl );
+      _currentClasses.push( classDecl );
+      try
+      {
+        super.visitClassDef( classDecl );
+      }
+      finally
+      {
+        _currentClasses.pop();
+      }
       inferProperties();
+    }
+
+    /**
+     * Rewrite a method reference that targets a readable property so that it references the generated getter
+     * method instead of the property name, e.g. {@code Person::name} becomes {@code Person::getName}.
+     * <p>
+     * This runs at the start of the ANALYZE phase, before javac attributes method bodies. Rewriting the reference
+     * name here lets javac resolve {@code Person::getName} as a normal unbound method reference and infer the
+     * target functional interface type (e.g. {@code Function<Person,String>}) correctly. Without this, javac
+     * cannot attribute {@code Person::name} (there is no {@code name()} method), which leaves the enclosing
+     * invocation with a broken type and cascades into errors for any chained references, e.g.
+     * {@code Optional.of(p).map( Person::name ).map(String::trim)} would fail to attribute {@code String::trim}
+     * because the receiver type of the outer {@code map} call is unresolved.
+     * <p>
+     * Only unbound references of the form {@code Type::prop} are rewritten (these are always getter-style
+     * references). Bound references such as {@code p::age} and writable-only properties are left for the
+     * lambda-based conversion in {@code Analyze_Finish#visitReference}.
+     */
+    @Override
+    public void visitReference( JCMemberReference tree )
+    {
+      super.visitReference( tree );
+
+      // resolve the receiver class. At the start of ANALYZE the qualifier has not been attributed, so this resolves
+      // the qualifier by name (e.g. Person in Person::name). A bound reference such as p::age has a variable as its
+      // qualifier, which cannot be resolved to a class by name, so it is left for the lambda conversion in
+      // Analyze_Finish (which handles both getter and setter semantics).
+      ClassSymbol receiverClass = resolveMethodRefReceiverClass( tree );
+      if( receiverClass == null )
+      {
+        return;
+      }
+
+      VarSymbol propField = findPropertyField( receiverClass, tree.name );
+      if( propField == null || !isReadableProperty( propField ) )
+      {
+        return;
+      }
+
+      // don't rewrite if there is a real method with the property's name, since the reference should resolve to it
+      if( hasMethodNamed( receiverClass, tree.name ) )
+      {
+        return;
+      }
+
+      MethodSymbol getMethod = resolveGetMethod( receiverClass.type, propField );
+      if( getMethod == null )
+      {
+        return;
+      }
+
+      // rewrite Person::name ==> Person::getName so javac can attribute it as a normal method reference
+      tree.name = getMethod.name;
+    }
+
+    /**
+     * Resolve the receiver class of a method reference, e.g. {@code Person} in {@code Person::name}. At the start
+     * of the ANALYZE phase the qualifier expression has not been attributed yet (its symbol and type are null), so
+     * the type is resolved from the qualifier's symbol/type when available, falling back to looking the type up by
+     * name in the scope of the enclosing class (its members, supertypes, and package).
+     */
+    private ClassSymbol resolveMethodRefReceiverClass( JCMemberReference tree )
+    {
+      JCExpression expr = tree.expr;
+
+      // the qualifier's resolved symbol, if it has been resolved (e.g. during Enter)
+      Symbol sym = null;
+      if( expr instanceof JCIdent )
+      {
+        sym = ((JCIdent)expr).sym;
+      }
+      else if( expr instanceof JCFieldAccess )
+      {
+        sym = ((JCFieldAccess)expr).sym;
+      }
+      if( sym instanceof ClassSymbol )
+      {
+        return (ClassSymbol)sym;
+      }
+
+      // the qualifier's type, if it has been attributed
+      Type exprType = expr.type;
+      if( exprType != null && exprType.tsym instanceof ClassSymbol )
+      {
+        return (ClassSymbol)exprType.tsym;
+      }
+
+      // the qualifier has not been attributed yet, resolve it by name in the scope of the enclosing class
+      return resolveTypeByName( expr );
+    }
+
+    /**
+     * Resolve a qualifier expression that names a type (e.g. {@code Person} or {@code Outer.Inner}) to its class
+     * symbol by looking the name up in the scope of the enclosing class: first its members (for nested classes),
+     * then its package (for same-package classes). Returns null if the name cannot be resolved.
+     */
+    private ClassSymbol resolveTypeByName( JCExpression expr )
+    {
+      String typeName = expr.toString();
+      if( typeName.isEmpty() )
+      {
+        return null;
+      }
+
+      JCClassDecl currentClass = _currentClasses.isEmpty() ? null : _currentClasses.peek();
+      if( currentClass == null || currentClass.sym == null )
+      {
+        return null;
+      }
+
+      // a simple name, e.g. Person -- look it up as a member of the enclosing class, then in its package
+      if( !typeName.contains( "." ) )
+      {
+        Name name = getNames().fromString( typeName );
+
+        // member of the enclosing class (e.g. a nested class)
+        ClassSymbol member = findClassMember( currentClass.sym, name );
+        if( member != null )
+        {
+          return member;
+        }
+
+        // a class in the same package as the enclosing class. Resolve it by fully-qualified name via the
+        // version-safe IDynamicJdk.getTypeElement, rather than reaching into javac's internal package Scope
+        // (PackageSymbol.members()), which is not a stable cross-version entry point.
+        Symbol.PackageSymbol packageSymbol = currentClass.sym.packge();
+        if( packageSymbol != null )
+        {
+          // an unnamed package has an empty qualified name, in which case the simple name is the FQN
+          String pkgName = packageSymbol.getQualifiedName().toString();
+          String fqn = pkgName.isEmpty() ? typeName : pkgName + "." + typeName;
+          ClassSymbol classSym = IDynamicJdk.instance().getTypeElement( _context, getCompilationUnit(), fqn );
+          if( classSym != null )
+          {
+            return classSym;
+          }
+        }
+        return null;
+      }
+
+      // a qualified name, e.g. Outer.Inner or pkg.Outer.Inner -- resolve the leftmost simple name, then walk the
+      // remaining components as nested members
+      int dot = typeName.indexOf( '.' );
+      ClassSymbol result = resolveTypeByName( makeIdent( typeName.substring( 0, dot ) ) );
+      if( result == null )
+      {
+        return null;
+      }
+      String remaining = typeName.substring( dot + 1 );
+      while( !remaining.isEmpty() )
+      {
+        int nextDot = remaining.indexOf( '.' );
+        String component = nextDot < 0 ? remaining : remaining.substring( 0, nextDot );
+        ClassSymbol nested = findClassMember( result, getNames().fromString( component ) );
+        if( nested == null )
+        {
+          return null;
+        }
+        result = nested;
+        remaining = nextDot < 0 ? "" : remaining.substring( nextDot + 1 );
+      }
+      return result;
+    }
+
+    private JCIdent makeIdent( String name )
+    {
+      return getTreeMaker().Ident( getNames().fromString( name ) );
+    }
+
+    /**
+     * Find a nested class member with the given name in the given class, searching its members and those of its
+     * supertypes.
+     */
+    private ClassSymbol findClassMember( ClassSymbol classSym, Name name )
+    {
+      for( Symbol member : IDynamicJdk.instance().getMembersByName( classSym, name ) )
+      {
+        if( member instanceof ClassSymbol )
+        {
+          return (ClassSymbol)member;
+        }
+      }
+      return null;
     }
 
     private void inferProperties()
@@ -1862,15 +2071,19 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
     }
 
     /**
-     * Convert a method reference to a property into a lambda that invokes the property's getter.
+     * Convert a property method reference that could not be renamed to a real accessor into an equivalent lambda.
      * <p>
-     * For example, given {@code @var String name;} in {@code Person}, the method reference {@code Person::name}
-     * does not resolve to a method (there is no {@code name()} method), so javac cannot attribute it as a normal
-     * method reference and reports {@code invalid.mref} (suppressed via {@link #isSuppressed}). Here we detect that
-     * the referenced name is a readable property on the receiver type and rewrite the reference into an equivalent
-     * lambda that calls the generated getter:
+     * Unbound getter references ({@code Person::name}) are already rewritten to the generated getter
+     * ({@code Person::getName}) in {@code Analyze_Start#visitReference}, so they never reach here. This handles the
+     * remaining cases that cannot be expressed as a simple rename:
+     * <ul>
+     *   <li>bound references such as {@code p::age}, whose qualifier is a variable rather than a type</li>
+     *   <li>writable-only properties, which have no getter to rename to</li>
+     * </ul>
+     * For these, the reference is replaced with a lambda that invokes the getter or setter, e.g.
      * <pre>
-     *   Person::name   ==>   ( p ) -> p.getName()
+     *   Person::name   ==>   ( p ) -> p.getName()      // getter
+     *   p::age         ==>   ( v ) -> p.setAge( v )   // setter
      * </pre>
      * This runs in ANALYZE:finished, before the DESUGAR phase, so the lambda is processed normally by
      * {@code LambdaToMethod} rather than the unattributed method reference (which would crash desugaring).
@@ -1937,32 +2150,40 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
       // and property types, so the resulting lambda type is concrete and compatible with the expected functional
       // interface. For a getter the input type is the receiver and the output type is the property type; for a setter
       // the input type is the property type.
+      MethodSymbol accessor;
+      Type targetType;
+      boolean isSetter;
       if( !fiReturnsVoid && getMethod != null && matchesArgType( fiArgtypes.get( 0 ), receiverType ) )
       {
         // getter reference, e.g. Person::name ==> ( p ) -> p.getName()
-        Type targetType = resolveTypeVars( rawTargetType, receiverType, propType );
         if( classDecl != null && !verifyAccess( tree, propField, getMethod, "Read" ) )
         {
           return;
         }
-        JCLambda lambda = (JCLambda)makePropertyLambda( tree, targetType, owner, receiverType, getMethod, false );
-        _propRefLambdas.add( lambda );
-        result = lambda;
-        fixEnclosingInvocation( tree, lambda );
+        accessor = getMethod;
+        targetType = resolveTypeVars( rawTargetType, receiverType, propType );
+        isSetter = false;
       }
       else if( fiReturnsVoid && setMethod != null && matchesArgType( fiArgtypes.get( 0 ), propType ) )
       {
         // setter reference, e.g. p::age ==> ( v ) -> p.setAge( v )
-        Type targetType = resolveTypeVars( rawTargetType, propType, null );
         if( classDecl != null && !verifyAccess( tree, propField, setMethod, "Write" ) )
         {
           return;
         }
-        JCLambda lambda = (JCLambda)makePropertyLambda( tree, targetType, owner, receiverType, setMethod, true );
-        _propRefLambdas.add( lambda );
-        result = lambda;
-        fixEnclosingInvocation( tree, lambda );
+        accessor = setMethod;
+        targetType = resolveTypeVars( rawTargetType, propType, null );
+        isSetter = true;
       }
+      else
+      {
+        return;
+      }
+
+      JCLambda lambda = (JCLambda)makePropertyLambda( tree, targetType, owner, receiverType, accessor, isSetter );
+      _propRefLambdas.add( lambda );
+      result = lambda;
+      fixEnclosingInvocation( tree, lambda );
     }
 
     /**
@@ -2079,7 +2300,7 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
         // parameter types via tree.meth.type.getParameterTypes() (JDK 25+ reads the selector's type)
         invocation.meth.type = methType;
 
-        Type returnType = ((Type.MethodType)methType).getReturnType();
+        Type returnType = methType.getReturnType();
         // guard against a malformed return type (e.g. null) which would crash the DESUGAR phase
         if( returnType != null )
         {
@@ -2189,8 +2410,7 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
           bound = types.erasure( param );
         }
         // the bound may itself be a type variable (e.g. `? extends U`), resolve it against the input/output types
-        Type resolved = resolveTypeVarInParam( bound, fiType, inputType, outputType );
-        return resolved;
+        return resolveTypeVarInParam( bound, fiType, inputType, outputType );
       }
       if( param instanceof Type.TypeVar )
       {
@@ -2227,7 +2447,6 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
     {
       TreeMaker make = getTreeMaker();
       Names names = getNames();
-      Types types = getTypes();
 
       // lambda parameter: for a getter it represents the receiver (e.g. `p` of type Person), for a setter it
       // represents the value being assigned (e.g. `v` of type int)
