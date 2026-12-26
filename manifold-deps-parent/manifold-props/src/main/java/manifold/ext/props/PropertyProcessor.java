@@ -2478,12 +2478,28 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
 
       JCLambda lambda = (JCLambda)make.Lambda( List.of( param ), body ).setPos( tree.pos );
 
-      IDynamicJdk.instance().setOwner( lambda, owner );
+      setOwner( lambda, owner );
 
       // set the lambda's type to the target functional interface type so it is desugared correctly
       lambda.type = targetType;
       IDynamicJdk.instance().setTargets( lambda, List.of( targetType ) );
       return lambda;
+    }
+
+    /**
+     * Set the owner of a functional expression (lambda or method reference).
+     * Note: the {@code owner} field on JCFunctionalExpression is not present on all JDKs (it existed in some JDK 11
+     * updates, was removed from JDK 16 through JDK 23, and was re-added in JDK 24+). A direct {@code tree.owner = owner}
+     * reference therefore fails to compile against JDKs that lack the field, so this default implementation sets it
+     * reflectively and simply no-ops when the field is absent.
+     */
+    private void setOwner( JCTree.JCFunctionalExpression tree, Symbol owner )
+    {
+      ReflectUtil.LiveFieldRef ownerField = ReflectUtil.WithNull.field( tree, "owner" );
+      if( ownerField != null )
+      {
+        ownerField.set( owner );
+      }
     }
 
     private int tempVarIndex;
