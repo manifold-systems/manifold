@@ -848,6 +848,10 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
 
         if( classDecl.sym != null )
         {
+          // generate bridge methods so a record can implement an interface that declares a property,
+          // e.g., interface Foo { @val String bar; } implemented by record R(String bar)
+          generateRecordInterfacePropertyBridges( classDecl );
+
           // perform property inference after Enter stage is done (first thing in Analyze_Start)
           _inferLater.add( classDecl.sym );
         }
@@ -856,6 +860,182 @@ public class PropertyProcessor implements ICompilerComponent, TaskListener
       {
         _classes.pop();
       }
+    }
+
+    private static final long RECORD = 1L << 61; // from Flags in newer JDKs
+
+    /**
+     * When a record implements a regular interface that declares a property, a conventional getter
+     * (e.g., {@code getBar()} / {@code isBar()}) is generated as an abstract method, but the record only provides
+     * its component accessor (e.g., {@code bar()}). This causes a "does not override abstract method" compile error.
+     * To bridge this gap, generate a conventional getter method in the record that simply delegates to the record's
+     * accessor.
+     * <p/>
+     * This runs during Enter:finished (not Enter:start) because {@code classDecl.sym} is not yet assigned during
+     * Enter:start, and the implemented interfaces (needed to detect the abstract getter) are only reachable via the
+     * class symbol. The generated bridge methods are added to {@code classDecl.defs} and entered as members via
+     * {@code MemberEnter#memberEnter} so javac recognizes them as implementations of the interface's abstract method.
+     */
+    private void generateRecordInterfacePropertyBridges( JCClassDecl classDecl )
+    {
+      if( !JreUtil.isJava16orLater() || !isRecord( classDecl ) )
+      {
+        return;
+      }
+
+      Symbol.ClassSymbol classSym = classDecl.sym;
+
+      // Determine actual record components and their types
+      List<JCVariableDecl> components = getRecordComponents( classDecl );
+      if( components.isEmpty() )
+      {
+        return;
+      }
+
+      // gather the method names the record already declares, so we don't generate a duplicate getter
+      Set<String> existingMethodNames = new HashSet<>();
+      for( JCTree def : classDecl.defs )
+      {
+        if( def instanceof JCMethodDecl )
+        {
+          existingMethodNames.add( ( (JCMethodDecl)def ).name.toString() );
+        }
+      }
+
+      TreeMaker make = TreeMaker.instance( _context );
+      ArrayList<JCTree> bridges = new ArrayList<>();
+
+      for( JCVariableDecl component : components )
+      {
+        String compName = component.name.toString();
+        Type componentType = component.sym != null ? component.sym.type : component.vartype.type;
+        // conventional getter name for this component, e.g., getBar() / isBar()
+        String getterName = conventionalGetterName( compName, componentType );
+
+        // skip if the record already declares this getter
+        if( existingMethodNames.contains( getterName ) )
+        {
+          continue;
+        }
+
+        // check that some implemented interface declares an abstract method with this getter name
+        if( !interfaceDeclaresAbstractMethod( classSym, getterName ) )
+        {
+          continue;
+        }
+
+        // copy annotations (e.g., @Nullable) from the record component to the bridge getter,
+        // e.g., record R(@Nullable String foo) -> record bridge getter: public @Nullable String getFoo()
+        List<JCAnnotation> bridgeAnnos = component.getModifiers().getAnnotations();
+
+        // generate:  public <Type> getterName() { return compName(); }
+        JCModifiers mods = (JCModifiers)make.Modifiers( PUBLIC, bridgeAnnos ).setPos( classDecl.pos );
+        Name name = getNames().fromString( getterName );
+        JCExpression resType = make.Type( componentType ).setPos( classDecl.pos );
+        JCExpression receiver = make.This( classSym.type ).setPos( classDecl.pos );
+        // record component accessor is a method named after the component, e.g., bar() for component "bar"
+        JCExpression accessorCall = make.Apply( List.nil(),
+          make.Select( receiver, getNames().fromString( compName ) ).setPos( classDecl.pos ),
+          List.nil() ).setPos( classDecl.pos );
+        JCBlock block = (JCBlock)make.Block( 0, List.of( make.Return( accessorCall ).setPos( classDecl.pos ) ) )
+          .setPos( classDecl.pos );
+        JCMethodDecl bridge = (JCMethodDecl)make.MethodDef(
+          mods, name, resType, List.nil(), List.nil(), List.nil(), block, null ).setPos( classDecl.pos );
+        bridges.add( bridge );
+        existingMethodNames.add( getterName );
+      }
+
+      if( !bridges.isEmpty() )
+      {
+        ArrayList<JCTree> newDefs = new ArrayList<>( classDecl.defs );
+        newDefs.addAll( bridges );
+        classDecl.defs = List.from( newDefs );
+
+        // define method symbols and add them to the class symbol's members so javac recognizes them as
+        // implementations of the interface's abstract getter
+        for( JCTree bridge : bridges )
+        {
+          ReflectUtil.method( MemberEnter.instance( _context ), "memberEnter", JCTree.class, Env.class )
+            .invoke( bridge, Enter.instance( _context ).getClassEnv( classSym ) );
+        }
+      }
+    }
+
+    private boolean isRecord( JCClassDecl classDecl )
+    {
+      // classDecl.sym is null during Enter:start, so detect via the tree kind (JDK 8-safe, matches ParamsProcessor)
+      return classDecl.getKind().name().equals( "RECORD" );
+    }
+
+    // Record components are the JCVariableDecl fields in classDecl.defs carrying the RECORD flag. This is
+    // JDK-version independent (does not rely on ClassSymbol#getRecordComponents) and matches ParamsProcessor.
+    private List<JCVariableDecl> getRecordComponents( JCClassDecl classDecl )
+    {
+      List<JCVariableDecl> components = List.nil();
+      for( JCTree def : classDecl.defs )
+      {
+        if( def instanceof JCVariableDecl && ( ( (JCVariableDecl)def ).getModifiers().flags & RECORD ) != 0 )
+        {
+          components = components.append( (JCVariableDecl)def );
+        }
+      }
+      return components;
+    }
+
+    private String conventionalGetterName( String componentName, Type componentType )
+    {
+      Symtab symtab = Symtab.instance( _context );
+      if( componentType == symtab.booleanType || componentType == getTypes().boxedTypeOrType( symtab.booleanType ) )
+      {
+        if( componentName.length() > 2 && componentName.startsWith( "is" ) &&
+          Character.isUpperCase( componentName.charAt( 2 ) ) )
+        {
+          return componentName;
+        }
+        return "is" + ManStringUtil.capitalize( componentName );
+      }
+      return "get" + ManStringUtil.capitalize( componentName );
+    }
+
+    private boolean interfaceDeclaresAbstractMethod( Symbol.ClassSymbol classSym, String methodName )
+    {
+      Name name = getNames().fromString( methodName );
+      return checkInterfaceAncestry( classSym, ifaceSym -> {
+        for( Symbol member : IDynamicJdk.instance().getMembers( ifaceSym ) )
+        {
+          if( member instanceof MethodSymbol &&
+            member.name == name &&
+            ( (MethodSymbol)member ).params().isEmpty() &&
+            ( member.flags() & ABSTRACT ) != 0 )
+          {
+            return Boolean.TRUE;
+          }
+        }
+        return Boolean.FALSE;
+      }, Boolean.FALSE );
+    }
+
+    private <R> R checkInterfaceAncestry( TypeSymbol ts, Function<ClassSymbol, R> check, R emptyResult )
+    {
+      if( !(ts instanceof ClassSymbol) )
+      {
+        return emptyResult;
+      }
+      ClassSymbol sym = (ClassSymbol)ts;
+      for( Type iface : sym.getInterfaces() )
+      {
+        R result = check.apply( (ClassSymbol)iface.tsym );
+        if( result != null && !result.equals( emptyResult ) )
+        {
+          return result;
+        }
+        result = checkInterfaceAncestry( iface.tsym, check, emptyResult );
+        if( result != null && !result.equals( emptyResult ) )
+        {
+          return result;
+        }
+      }
+      return emptyResult;
     }
 
     @Override
