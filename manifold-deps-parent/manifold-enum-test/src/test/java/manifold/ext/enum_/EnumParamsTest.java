@@ -17,6 +17,9 @@
 package manifold.ext.enum_;
 
 import junit.framework.TestCase;
+import org.jspecify.annotations.Nullable;
+
+import java.util.Arrays;
 
 public class EnumParamsTest extends TestCase
 {
@@ -30,6 +33,19 @@ public class EnumParamsTest extends TestCase
 
     assertEquals( 7, Day.SUNDAY.dayOfTheWeek() );
     assertEquals( "Sun", Day.SUNDAY.value() );
+  }
+
+  public void testDirectPropertyAccess()
+  {
+    // Direct property access (no parentheses) should resolve to the generated accessors.
+    assertEquals( 1, Day.MONDAY.dayOfTheWeek );
+    assertEquals( "Mon", Day.MONDAY.value );
+
+    assertEquals( 3, Day.WEDNESDAY.dayOfTheWeek );
+    assertEquals( "Wed", Day.WEDNESDAY.value );
+
+    assertEquals( 7, Day.SUNDAY.dayOfTheWeek );
+    assertEquals( "Sun", Day.SUNDAY.value );
   }
 
   public void testEnumValues()
@@ -65,33 +81,64 @@ public class EnumParamsTest extends TestCase
     assertEquals( "Monday is day 1", result );
   }
 
+  private String describeDay( Day day )
+  {
+    switch( day )
+    {
+      case MONDAY:
+        return "Monday is day " + day.dayOfTheWeek();
+      case TUESDAY:
+        return "Tuesday is day " + day.dayOfTheWeek();
+      default:
+        return "Unknown";
+    }
+  }
+
+  public void testPrivateHiddenField() throws Exception
+  {
+    // WithHiddenField declares a user-defined private field alongside the generated params.
+    // The generated constructor/accessors still work, and the hidden field is set by the
+    // user-defined constructor.
+    assertEquals( 1, WithHiddenField.MONDAY.dayOfTheWeek() );
+    assertEquals( "MON", WithHiddenField.MONDAY.label() );
+    assertEquals( 2, WithHiddenField.TUESDAY.dayOfTheWeek() );
+    assertEquals( "TUE", WithHiddenField.TUESDAY.label() );
+
+    // Verify the private 'label' field actually exists and is private (i.e. not exposed).
+    java.lang.reflect.Field labelField = WithHiddenField.class.getDeclaredField( "label" );
+    assertNotNull( "Private field 'label' should exist", labelField );
+    assertTrue( "Field 'label' should be private",
+      java.lang.reflect.Modifier.isPrivate( labelField.getModifiers() ) );
+
+    // Verify the hidden field is set correctly per constant, via reflection.
+    labelField.setAccessible( true );
+    assertEquals( "MON", labelField.get( WithHiddenField.MONDAY ) );
+    assertEquals( "TUE", labelField.get( WithHiddenField.TUESDAY ) );
+
+    // The generated param fields should also exist alongside the hidden field.
+    assertNotNull( WithHiddenField.class.getDeclaredField( "dayOfTheWeek" ) );
+    assertNotNull( WithHiddenField.class.getDeclaredField( "value" ) );
+  }
+
   public void testEnumParamAnnotationsPropagated() throws Exception
   {
-    // The @Nullable annotation on the 'value' param should be copied to the generated field and accessor
-    java.lang.reflect.Field field = Day.class.getDeclaredField( "value" );
+    // Annotated has a @Nullable param — the annotation should be copied to the generated
+    // field and accessor. jspecify @Nullable has RUNTIME retention, so we can verify it.
+    java.lang.reflect.Field field = Annotated.class.getDeclaredField( "value" );
     assertNotNull( "Field 'value' should exist", field );
-    // Verify the annotation is present on the field (jspecify @Nullable has RUNTIME retention or CLASS retention)
-    // We check that the annotation type name matches
-    for( java.lang.annotation.Annotation ann : field.getAnnotations() )
-    {
-      if( ann.annotationType().getName().contains( "Nullable" ) )
-      {
-        return; // success — @Nullable found on field
-      }
-    }
-    // Also check the accessor method
-    java.lang.reflect.Method accessor = Day.class.getMethod( "value" );
+    assertTrue( "@Nullable should be propagated to the generated field",
+      hasNullable( field.getAnnotations() ) );
+
+    java.lang.reflect.Method accessor = Annotated.class.getMethod( "value" );
     assertNotNull( "Accessor 'value()' should exist", accessor );
-    for( java.lang.annotation.Annotation ann : accessor.getAnnotations() )
-    {
-      if( ann.annotationType().getName().contains( "Nullable" ) )
-      {
-        return; // success — @Nullable found on accessor
-      }
-    }
-    // If we get here, the annotation wasn't found at runtime — that's acceptable for
-    // CLASS-retention annotations. The important thing is that compilation succeeded
-    // without errors, which proves the annotations were correctly propagated in the AST.
+    assertTrue(
+      "@Nullable should be propagated to the generated accessor",
+      hasNullable( accessor.getAnnotations() ) );
+  }
+
+  private static boolean hasNullable( java.lang.annotation.Annotation[] annotations )
+  {
+    return Arrays.stream( annotations ).anyMatch( anno -> anno.annotationType().getName().contains( "Nullable" ) );
   }
 
   public void testEnumWithUserDefinedConstructorAndAccessor()
@@ -104,37 +151,26 @@ public class EnumParamsTest extends TestCase
     assertEquals( "2 - Tue", CustomEnum.TUESDAY.value() );
   }
 
-  private String describeDay(Day day) {
-    switch (day) {
-      case MONDAY:
-        return "Monday is day " + day.dayOfTheWeek();
-      case TUESDAY:
-        return "Tuesday is day " + day.dayOfTheWeek();
-      default:
-        return "Unknown";
-    }
-  }
-
   // --- Test enums ---
 
 
-  enum Day(int dayOfTheWeek, String value)
+  enum Day( int dayOfTheWeek, String value )
   {
-    MONDAY(1, "Mon"),
-    TUESDAY(2, "Tue"),
-    WEDNESDAY(3, "Wed"),
-    THURSDAY(4, "Thu"),
-    FRIDAY(5, "Fri"),
-    SATURDAY(6, "Sat"),
-    SUNDAY(7, "Sun");
+    MONDAY( 1, "Mon" ),
+    TUESDAY( 2, "Tue" ),
+    WEDNESDAY( 3, "Wed" ),
+    THURSDAY( 4, "Thu" ),
+    FRIDAY( 5, "Fri" ),
+    SATURDAY( 6, "Sat" ),
+    SUNDAY( 7, "Sun" );
   }
 
-  enum EnumWithOverride(String value) implements EnumInterface
+  enum EnumWithOverride( String value ) implements EnumInterface
   {
-    MON("MON"),
-    TUE("TUE");
+    MON( "MON" ),
+    TUE( "TUE" );
 
-    EnumWithOverride(String value)
+    EnumWithOverride( String value )
     {
       this.value = value;
     }
@@ -145,18 +181,38 @@ public class EnumParamsTest extends TestCase
     String value();
   }
 
-  enum Config(int timeout, boolean debug, String configName)
+  enum Annotated( int dayOfTheWeek, @Nullable String value )
   {
-    DEFAULT(42, true, "test");
+    MONDAY( 1, "Mon" );
   }
 
-  enum CustomEnum(int dayOfTheWeek, String value)
+  enum WithHiddenField( int dayOfTheWeek, String value )
   {
-    MONDAY(1, "Mon"),
-    TUESDAY(2, "Tue");
+    MONDAY( 1, "Mon" ),
+    TUESDAY( 2, "Tue" );
+
+    private String label;
+
+    WithHiddenField( int dayOfTheWeek, String value )
+    {
+      this.dayOfTheWeek = dayOfTheWeek;
+      this.value = value;
+      this.label = value.toUpperCase();
+    }
+
+    public String label()
+    {
+      return this.label;
+    }
+  }
+
+  enum CustomEnum( int dayOfTheWeek, String value )
+  {
+    MONDAY( 1, "Mon" ),
+    TUESDAY( 2, "Tue" );
 
     // User-defined constructor — processor should NOT generate one
-    CustomEnum(int dayOfTheWeek, String value)
+    CustomEnum( int dayOfTheWeek, String value )
     {
       this.dayOfTheWeek = dayOfTheWeek;
       this.value = dayOfTheWeek + " - " + value;
