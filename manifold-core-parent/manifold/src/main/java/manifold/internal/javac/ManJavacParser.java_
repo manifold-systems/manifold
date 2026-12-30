@@ -18,12 +18,15 @@ package com.sun.tools.javac.parser;
 
 import com.sun.tools.javac.code.Flags;
 import com.sun.tools.javac.code.Source;
+import com.sun.tools.javac.code.TypeTag;
 import com.sun.tools.javac.parser.Tokens.Comment;
 import com.sun.tools.javac.parser.Tokens.Token;
 import com.sun.tools.javac.parser.Tokens.TokenKind;
 import com.sun.tools.javac.tree.JCTree;
+import com.sun.tools.javac.tree.JCTree.JCClassDecl;
 import com.sun.tools.javac.tree.JCTree.JCExpression;
 import com.sun.tools.javac.tree.JCTree.JCModifiers;
+import com.sun.tools.javac.tree.JCTree.JCTypeParameter;
 import com.sun.tools.javac.tree.JCTree.JCVariableDecl;
 import com.sun.tools.javac.tree.TreeInfo;
 import com.sun.tools.javac.tree.TreeMaker;
@@ -78,6 +81,9 @@ public class ManJavacParser extends JavacParser
   private static Method method_parsePattern = null;
   private static Method method_toP = null;
   private static Method method_to = null;
+  private static Method method_formalParameters_8 = null;
+  private static Method method_formalParameters_17 = null;
+  private static Method method_enumParamListsPut = null;
   private static int JAVA_VERSION = getJavaVersion();
   private static int java_ver = 0;
   static
@@ -105,6 +111,17 @@ public class ManJavacParser extends JavacParser
       catch( Throwable ignore )
       {
         // greater than 8 (either 11 or 17)
+      }
+
+      // JDK 8: formalParameters(boolean)
+      try
+      {
+        method_formalParameters_8 = JavacParser.class.getDeclaredMethod( "formalParameters", boolean.class );
+        method_formalParameters_8.setAccessible( true );
+      }
+      catch( Exception ignore )
+      {
+        // JDK 17+, method signature changed to formalParameters(boolean, boolean)
       }
 
       java_ver = 8;
@@ -167,6 +184,33 @@ public class ManJavacParser extends JavacParser
       // Java 17+
       method_peekToken = JavacParser.class.getDeclaredMethod( "peekToken", int.class, Predicate.class );
       method_peekToken.setAccessible( true );
+
+      // Java 17+: formalParameters(boolean, boolean)
+      try
+      {
+        method_formalParameters_17 = JavacParser.class.getDeclaredMethod( "formalParameters", boolean.class, boolean.class );
+        method_formalParameters_17.setAccessible( true );
+      }
+      catch( Exception ignore )
+      {
+        // JDK < 17, fall back to 1-arg version
+      }
+
+      // EnumParamLists.put(JCClassDecl, List) — loaded into javac's classloader by JavacPlugin
+      try
+      {
+        System.err.println( "[ManJavacParser] static init: attempting to load EnumParamLists" );
+        Class<?> enumParamListsClass = Class.forName( "manifold.internal.javac.EnumParamLists", true, JavacParser.class.getClassLoader() );
+        System.err.println( "[ManJavacParser] static init: EnumParamLists loaded: " + enumParamListsClass );
+        method_enumParamListsPut = enumParamListsClass.getDeclaredMethod( "put", JCClassDecl.class, List.class );
+        method_enumParamListsPut.setAccessible( true );
+        System.err.println( "[ManJavacParser] static init: method_enumParamListsPut set" );
+      }
+      catch( Exception e )
+      {
+        System.err.println( "[ManJavacParser] static init: ERROR loading EnumParamLists: " + e );
+        // EnumParamLists not available; enum params won't be recorded
+      }
 
       java_ver = 17;
 
@@ -519,6 +563,222 @@ public class ManJavacParser extends JavacParser
       token.kind == LPAREN;
   }
 
+  /** EnumDeclaration = ENUM Ident [TypeParameters] "(" FormalParameterList ")" [IMPLEMENTS TypeList] EnumBody
+   *                  | ENUM Ident [TypeParameters] [IMPLEMENTS TypeList] EnumBody
+   *
+   * <h3>Manifold extension: record-style enum parameter lists</h3>
+   * <p>Supports a record-style parameter list declared directly on an enum declaration, e.g.:
+   * <pre>{@code
+   * enum Day(int dayOfTheWeek, String value) {
+   *     MONDAY(1, "Mon"),
+   *     TUESDAY(2, "Tue");
+   * }
+   * }</pre>
+   *
+   * <p>javac's grammar has no such production, so we intercept here: after parsing the enum name (and any type
+   * parameters, which enums may not have), if the next token is {@code '('} we parse a formal parameter list and
+   * record it via {@link EnumParamLists} keyed by the resulting enum declaration. The {@code EnumProcessor} later
+   * desugars this into fields, a canonical constructor, and accessor methods.
+   *
+   * <p>If there is no {@code '('} after the name, we defer to the standard javac implementation unchanged.
+   *
+   * <h3>JDK version differences</h3>
+   * <p>In JDK 8, {@code enumDeclaration} is called after the parser has already consumed the {@code ENUM} keyword,
+   * so the current token is at the enum name identifier. In later JDKs, the {@code ENUM} keyword may still be
+   * pending. We handle both cases via {@link #isEnumParamListStart()}.
+   *
+   * @param mods the modifiers for the enum declaration (will have {@code Flags.ENUM} added)
+   * @param dc   the doc comment, if any
+   * @return the parsed enum class declaration
+   */
+  @Override
+  protected JCClassDecl enumDeclaration( JCModifiers mods, Comment dc )
+  {
+    // Only take over when a parameter list directly follows the enum name.
+    if( !isEnumParamListStart() )
+    {
+      return super.enumDeclaration( mods, dc );
+    }
+
+    int pos = token.pos;
+
+    // In JDK 8, ENUM is already consumed. In later JDKs, it may still be pending.
+    if( token.kind == ENUM )
+    {
+      accept( ENUM );
+    }
+
+    // JDK 8: ident() is the method to parse an identifier (typeName() was added in later JDKs)
+    Name name = ident();
+
+    // enums may not be generic; javac reports this in super.enumDeclaration. We mirror that check so error behavior is
+    // consistent whether or not a parameter list is present.
+    // JDK 8: typeParametersOpt() takes no arguments
+    List<JCTypeParameter> typarams = typeParametersOpt();
+    if( typarams != null && !typarams.isEmpty() )
+    {
+      reportEnumCantBeGeneric( typarams.head.pos );
+    }
+
+    // parameter list: '(' FormalParameterList ')'
+    // Use reflection to call formalParameters with the correct signature for the running JDK version.
+    // JDK 8: formalParameters(boolean)
+    // JDK 17+: formalParameters(boolean, boolean)
+    List<JCVariableDecl> params = _formalParameters( false );
+
+    List<JCExpression> implementing = List.nil();
+    if( token.kind == IMPLEMENTS )
+    {
+      nextToken();
+      implementing = typeList();
+    }
+
+    List<JCTree> defs = enumBody( name );
+    mods.flags |= Flags.ENUM;
+
+    JCClassDecl result = _toP( F.at( pos ).ClassDef( mods, name, List.nil(), null, implementing, defs ) );
+    if( params != null && !params.isEmpty() )
+    {
+      _putEnumParamLists( result, params );
+    }
+    return result;
+  }
+
+  /**
+   * Determine whether an enum parameter list begins at the current position.
+   *
+   * <p>This method performs lookahead to check if the token sequence matches the pattern:
+   * {@code [ENUM] IDENTIFIER [type-params...] '('}. If a {@code '('} follows the enum name (and optional type
+   * parameters), we have a record-style parameter list. Returns {@code false} (deferring to {@code super}) if the
+   * shape does not match, so ordinary enums are unaffected.
+   *
+   * <h3>JDK version differences</h3>
+   * <p>In JDK 8, {@code enumDeclaration} is called with the token already past {@code ENUM}, so the current token
+   * is the name identifier. In later JDKs, {@code enumDeclaration} may be called with the token at {@code ENUM}.
+   * We handle both cases by checking whether the current token is {@code ENUM} and skipping it if so.
+   *
+   * @return {@code true} if a record-style enum parameter list is detected, {@code false} otherwise
+   */
+  private boolean isEnumParamListStart()
+  {
+    // In JDK 8, enumDeclaration is called with token already past ENUM, so token is at the name identifier.
+    // In later JDKs, enumDeclaration may be called with token at ENUM. Handle both cases.
+    int i = 0;
+    if( token.kind == ENUM )
+    {
+      i++; // skip ENUM keyword (later JDKs)
+    }
+    // Now at the name identifier
+    System.err.println( "[ManJavacParser] isEnumParamListStart: token.kind=" + token.kind + " i=" + i );
+    if( S.token( i ).kind != IDENTIFIER )
+    {
+      System.err.println( "[ManJavacParser] isEnumParamListStart: S.token(" + i + ").kind=" + S.token( i ).kind + " != IDENTIFIER" );
+      return false;
+    }
+    i++; // skip name
+    // skip optional type parameters '<' ... '>'
+    if( S.token( i ).kind == LT )
+    {
+      int depth = 0;
+      for( ; ; i++ )
+      {
+        TokenKind tk = S.token( i ).kind;
+        if( tk == LT )
+        {
+          depth++;
+        }
+        else if( tk == GT || tk == GTGT || tk == GTGTGT )
+        {
+          depth--;
+          if( depth <= 0 )
+          {
+            i++;
+            break;
+          }
+        }
+        else if( tk == EOF )
+        {
+          return false;
+        }
+      }
+    }
+    boolean result = S.token( i ).kind == LPAREN;
+    System.err.println( "[ManJavacParser] isEnumParamListStart: S.token(" + i + ").kind=" + S.token( i ).kind + " result=" + result );
+    return result;
+  }
+
+  private void reportEnumCantBeGeneric( int pos )
+  {
+    try
+    {
+      if( java_ver >= 11 )
+      {
+        Object error = Class.forName( "com.sun.tools.javac.resources.CompilerProperties$Errors" )
+          .getMethod( "EnumCantBeGeneric" ).invoke( null );
+        method_reportSyntaxError.invoke( this, pos, error );
+      }
+      else
+      {
+        method_reportSyntaxError.invoke( this, pos, "proc.messager", new Object[]{"enums are not allowed to be generic"} );
+      }
+    }
+    catch( Throwable ignore )
+    {
+      // best-effort diagnostic; do not let a failure here break parsing of a valid enum-with-params
+    }
+  }
+
+  /**
+   * Record enum parameter lists via {@code EnumParamLists.put()}.
+   *
+   * <p>Uses reflection because {@code EnumParamLists} lives in the manifold core jar (loaded into javac's
+   * classloader by {@code JavacPlugin}) and is not visible at compile time from the
+   * {@code com.sun.tools.javac.parser} package when patching into {@code jdk.compiler}.
+   *
+   * <p>The method is lazily loaded on first use. If the static initializer failed to load it (e.g. because
+   * {@code EnumParamLists} was not yet available in javac's classloader), this method attempts a lazy load.
+   *
+   * @param classDecl the enum's class declaration tree
+   * @param params    the parsed formal parameters declared on the enum
+   */
+  private void _putEnumParamLists( JCClassDecl classDecl, List<JCVariableDecl> params )
+  {
+    System.err.println( "[ManJavacParser] _putEnumParamLists: classDecl=" + classDecl.name + " params=" + (params != null ? params.length() : "null") );
+    // Lazy-load EnumParamLists.put method if not already initialized
+    if( method_enumParamListsPut == null )
+    {
+      try
+      {
+        System.err.println( "[ManJavacParser] _putEnumParamLists: lazy-loading EnumParamLists" );
+        Class<?> enumParamListsClass = Class.forName( "manifold.internal.javac.EnumParamLists", true, JavacParser.class.getClassLoader() );
+        System.err.println( "[ManJavacParser] _putEnumParamLists: EnumParamLists loaded: " + enumParamListsClass );
+        method_enumParamListsPut = enumParamListsClass.getDeclaredMethod( "put", JCClassDecl.class, List.class );
+        method_enumParamListsPut.setAccessible( true );
+        System.err.println( "[ManJavacParser] _putEnumParamLists: method_enumParamListsPut set via lazy load" );
+      }
+      catch( Throwable e )
+      {
+        System.err.println( "[ManJavacParser] _putEnumParamLists: lazy load ERROR: " + e );
+      }
+    }
+    if( method_enumParamListsPut != null )
+    {
+      try
+      {
+        method_enumParamListsPut.invoke( null, classDecl, params );
+        System.err.println( "[ManJavacParser] _putEnumParamLists: SUCCESS" );
+      }
+      catch( Throwable e )
+      {
+        System.err.println( "[ManJavacParser] _putEnumParamLists: invoke ERROR " + e );
+      }
+    }
+    else
+    {
+      System.err.println( "[ManJavacParser] _putEnumParamLists: method_enumParamListsPut is still null" );
+    }
+  }
+
   @Override
   protected JCExpression term3()
   {
@@ -788,6 +1048,35 @@ public class ManJavacParser extends JavacParser
     try
     {
       return JAVA_VERSION >= 26 ? (T)method_toP.invoke( this, t ) : _endPosTable.toP(t);
+    }
+    catch( Throwable e )
+    {
+      throw new RuntimeException( e );
+    }
+  }
+
+  /**
+   * Call formalParameters with the correct signature for the running JDK version.
+   * JDK 8: formalParameters(boolean)
+   * JDK 17+: formalParameters(boolean, boolean)
+   */
+  @SuppressWarnings("unchecked")
+  private List<JCVariableDecl> _formalParameters( boolean lambdaParameter )
+  {
+    try
+    {
+      if( method_formalParameters_8 != null )
+      {
+        return (List<JCVariableDecl>)method_formalParameters_8.invoke( this, lambdaParameter );
+      }
+      else if( method_formalParameters_17 != null )
+      {
+        return (List<JCVariableDecl>)method_formalParameters_17.invoke( this, lambdaParameter, false );
+      }
+      else
+      {
+        throw new IllegalStateException( "Neither formalParameters(boolean) nor formalParameters(boolean, boolean) found on JavacParser" );
+      }
     }
     catch( Throwable e )
     {

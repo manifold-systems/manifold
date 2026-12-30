@@ -1470,6 +1470,14 @@ public class JavacPlugin implements Plugin, TaskListener
   private static void loadJavacParserClass()
   {
     ClassLoader classLoader = JavacParser.class.getClassLoader();
+
+    // Load EnumParamLists into javac's classloader BEFORE ManJavacParser, because ManJavacParser's
+    // static initializer references EnumParamLists via Class.forName(). If EnumParamLists is not yet
+    // available in javac's classloader when ManJavacParser's static init runs, the lookup fails and
+    // enum params won't be recorded. See EnumParamLists for details on why this side-channel is needed.
+    loadClassIntoJavacClassLoader( classLoader, "manifold.internal.javac.EnumParamLists",
+      "manifold/internal/javac/EnumParamLists.clazz" );
+
     String manJavacParser = JreUtil.isJava27orLater() ? "ManJavacParser_27" : "ManJavacParser";
     synchronized(
       ReflectUtil.method( classLoader, "getClassLoadingLock", String.class )
@@ -1490,6 +1498,60 @@ public class JavacPlugin implements Plugin, TaskListener
         {
           throw new RuntimeException( e );
         }
+      }
+    }
+  }
+
+  /**
+   * Load a class from a {@code .clazz} resource into the given classloader (typically javac's internal classloader).
+   *
+   * <p>This is used to load Manifold classes (such as {@code EnumParamLists} and {@code ManJavacParser}) into
+   * javac's own classloader so they can access package-private javac internals. The resource is read from the
+   * manifold plugin's classloader and defined into the target classloader.
+   *
+   * <p>If the class is already loaded in the target classloader, this method is a no-op.
+   *
+   * @param targetClassLoader the classloader to define the class into (typically javac's classloader)
+   * @param className         the fully qualified class name to define
+   * @param resourcePath      the path to the {@code .clazz} resource within the manifold plugin's classloader
+   */
+  private static void loadClassIntoJavacClassLoader( ClassLoader targetClassLoader, String className, String resourcePath )
+  {
+    System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: className=" + className + " resourcePath=" + resourcePath );
+    synchronized(
+      ReflectUtil.method( targetClassLoader, "getClassLoadingLock", String.class )
+        .invoke( className ) )
+    {
+      if( null == ReflectUtil.method( targetClassLoader, "findLoadedClass", String.class )
+        .invoke( className ) )
+      {
+        InputStream is = JavacPlugin.class.getClassLoader().getResourceAsStream( resourcePath );
+        if( is == null )
+        {
+          System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: resource not found: " + resourcePath );
+          return; // resource not found, skip silently
+        }
+        try
+        {
+          byte[] content = StreamUtil.getContent( is );
+          System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: defining class, content length=" + content.length );
+          ReflectUtil.method( targetClassLoader, "defineClass", String.class, byte[].class, int.class, int.class )
+            .invoke( className, content, 0, content.length );
+          System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: SUCCESS" );
+        }
+        catch( IOException e )
+        {
+          System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: IOException " + e );
+          throw new RuntimeException( e );
+        }
+        catch( Throwable e )
+        {
+          System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: ERROR " + e );
+        }
+      }
+      else
+      {
+        System.err.println( "[JavacPlugin] loadClassIntoJavacClassLoader: already loaded" );
       }
     }
   }

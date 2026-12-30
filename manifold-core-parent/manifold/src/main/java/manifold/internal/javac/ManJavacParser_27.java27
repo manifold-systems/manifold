@@ -22,8 +22,10 @@ import com.sun.tools.javac.parser.Tokens.Comment;
 import com.sun.tools.javac.parser.Tokens.Token;
 import com.sun.tools.javac.parser.Tokens.TokenKind;
 import com.sun.tools.javac.tree.JCTree;
+import com.sun.tools.javac.tree.JCTree.JCClassDecl;
 import com.sun.tools.javac.tree.JCTree.JCExpression;
 import com.sun.tools.javac.tree.JCTree.JCModifiers;
+import com.sun.tools.javac.tree.JCTree.JCTypeParameter;
 import com.sun.tools.javac.tree.JCTree.JCVariableDecl;
 import com.sun.tools.javac.tree.TreeInfo;
 import com.sun.tools.javac.util.Assert;
@@ -32,6 +34,8 @@ import com.sun.tools.javac.util.List;
 import com.sun.tools.javac.util.ListBuffer;
 import com.sun.tools.javac.util.Name;
 import com.sun.tools.javac.util.Names;
+
+import manifold.internal.javac.EnumParamLists;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -428,6 +432,129 @@ public class ManJavacParser_27 extends JavacParser
       token.kind == IDENTIFIER ||
       token.kind == INTLITERAL || token.kind == LONGLITERAL || token.kind == FLOATLITERAL || token.kind == DOUBLELITERAL || token.kind == STRINGLITERAL ||
       token.kind == LPAREN;
+  }
+
+  /** EnumDeclaration = ENUM Ident [TypeParameters] "(" FormalParameterList ")" [IMPLEMENTS TypeList] EnumBody
+   *                  | ENUM Ident [TypeParameters] [IMPLEMENTS TypeList] EnumBody
+   *
+   * <p/>
+   * Manifold: support a record-style parameter list declared directly on an enum declaration, e.g.
+   * {@code enum Day(int dayOfTheWeek, String value) { MONDAY(1, "Mon"), ... }}. javac's grammar has no such production,
+   * so we intercept here: after parsing the enum name (and any type parameters, which enums may not have), if the next
+   * token is '(' we parse a formal parameter list and record it via {@link EnumParamLists} keyed by the resulting enum
+   * declaration. The {@code EnumProcessor} later desugars this into fields, a canonical constructor, accessors, and
+   * rewrites each constant's arguments into the implicit {@code super(...)} call.
+   * <p/>
+   * If there is no '(' after the name, we defer to the standard javac implementation unchanged.
+   */
+  @Override
+  protected JCClassDecl enumDeclaration( JCModifiers mods, Comment dc )
+  {
+    // Only take over when a parameter list directly follows the enum name.
+    if( !isEnumParamListStart() )
+    {
+      return super.enumDeclaration( mods, dc );
+    }
+
+    int pos = token.pos;
+    accept( ENUM );
+
+    Name name = typeName();
+
+    // enums may not be generic; javac reports this in super.enumDeclaration. We mirror that check so error behavior is
+    // consistent whether or not a parameter list is present.
+    int typeNamePos = token.pos;
+    List<JCTypeParameter> typarams = typeParametersOpt( true );
+    if( typarams == null || !typarams.isEmpty() )
+    {
+      int errorPosition = typarams == null ? typeNamePos : typarams.head.pos;
+      reportEnumCantBeGeneric( errorPosition );
+    }
+
+    // parameter list: '(' FormalParameterList ')'
+    List<JCVariableDecl> params = formalParameters( false, true );
+
+    List<JCExpression> implementing = List.nil();
+    if( token.kind == IMPLEMENTS )
+    {
+      nextToken();
+      implementing = typeList();
+    }
+
+    List<JCTree> defs = enumBody( name );
+    mods.flags |= Flags.ENUM;
+    JCClassDecl result = toP( F.at( pos ).ClassDef( mods, name, List.nil(), null, implementing, defs ) );
+    EnumParamLists.put( result, params );
+    return result;
+  }
+
+  /**
+   * Determine whether an enum parameter list begins at the current position. This method is invoked with the parser
+   * positioned at the ENUM keyword. We scan: ENUM, then the name identifier, then optionally type parameters, and check
+   * whether a '(' follows. Returns false (deferring to super) if the shape does not match, so ordinary enums are
+   * unaffected.
+   */
+  private boolean isEnumParamListStart()
+  {
+    if( token.kind != ENUM )
+    {
+      return false;
+    }
+    // lookahead: ENUM(0) IDENTIFIER(1) [type params...] '('
+    int i = 1; // skip ENUM
+    if( S.token( i ).kind != IDENTIFIER )
+    {
+      return false;
+    }
+    i++; // skip name
+    // skip optional type parameters '<' ... '>'
+    if( S.token( i ).kind == LT )
+    {
+      int depth = 0;
+      for( ; ; i++ )
+      {
+        TokenKind tk = S.token( i ).kind;
+        if( tk == LT )
+        {
+          depth++;
+        }
+        else if( tk == GT || tk == GTGT || tk == GTGTGT )
+        {
+          depth--;
+          if( depth <= 0 )
+          {
+            i++;
+            break;
+          }
+        }
+        else if( tk == EOF )
+        {
+          return false;
+        }
+      }
+    }
+    return S.token( i ).kind == LPAREN;
+  }
+
+  private void reportEnumCantBeGeneric( int pos )
+  {
+    try
+    {
+      if( java_ver >= 11 )
+      {
+        Object error = Class.forName( "com.sun.tools.javac.resources.CompilerProperties$Errors" )
+          .getMethod( "EnumCantBeGeneric" ).invoke( null );
+        method_reportSyntaxError.invoke( this, pos, error );
+      }
+      else
+      {
+        method_reportSyntaxError.invoke( this, pos, "proc.messager", new Object[]{"enums are not allowed to be generic"} );
+      }
+    }
+    catch( Throwable ignore )
+    {
+      // best-effort diagnostic; do not let a failure here break parsing of a valid enum-with-params
+    }
   }
 
   @Override

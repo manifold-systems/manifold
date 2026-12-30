@@ -30,6 +30,8 @@
     <module>manifold-darkj-test</module>
     <module>manifold-highjump</module>
     <module>manifold-highjump-test</module>
+    <module>manifold-enum</module>
+    <module>manifold-enum-test</module>
     <module>manifold-exceptions</module>
     <module>manifold-exceptions-test</module>
     <module>manifold-ext</module>
